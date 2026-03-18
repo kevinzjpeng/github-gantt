@@ -10,7 +10,7 @@ import { setStatus, parseRepo, getConfig } from './config.js';
 import { updateSaveBtn, getLiveTasks, getVisibleTasks } from './tasks.js';
 import { buildLabelFilter, applyLabelFilter } from './filters.js';
 import { applyBarColors } from './gantt-renderer.js';
-import { updateIssueBody, updateIssueLabels, addSubIssue } from './github.js';
+import { updateIssueBody, updateIssueLabels, addSubIssue, updateProjectDates, getProjectInfo } from './github.js';
 import { buildUpdatedBody, issueToTask } from './mapper.js';
 
 const saveBtn = document.getElementById('save-btn');
@@ -54,12 +54,24 @@ export async function saveChanges() {
     }
     state.pendingLabelChanges.clear();
 
-    // 2. Save date/progress changes (body updates)
+    // 2. Save date/progress changes (body updates + project fields if applicable)
     for (const [issueNumber, changes] of state.pendingChanges.entries()) {
         const issue = state.allIssues.find((i) => String(i.number) === issueNumber);
         if (!issue) { failed++; continue; }
 
         try {
+            // Save dates to project fields if we're using a project
+            if (state.projectId && changes.start && changes.end) {
+                const projectInfo = await getProjectInfo(parsed.owner, state.projectId, token);
+                await updateProjectDates(
+                    projectInfo.nodeId,
+                    issue.node_id,
+                    changes.start,
+                    changes.end,
+                    token
+                );
+            }
+
             const newBody = buildUpdatedBody(issue, changes);
             const updated = await updateIssueBody(parsed.owner, parsed.repo, token, issueNumber, newBody);
             const idx = state.allIssues.indexOf(issue);

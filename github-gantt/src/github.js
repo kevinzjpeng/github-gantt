@@ -428,3 +428,132 @@ export async function fetchProjectDates(projectNodeId, token) {
 
     return issueDates;
 }
+
+/**
+ * Update project item date field values via GraphQL mutation.
+ * Finds or creates the Start Date and End Date fields and updates them for the given issue.
+ * @param {string} projectNodeId - The global node ID of the project
+ * @param {string} issueNodeId - The global node ID of the issue
+ * @param {string} startDate - Start date in YYYY-MM-DD format
+ * @param {string} endDate - End date in YYYY-MM-DD format
+ * @param {string} token - GitHub API token
+ */
+export async function updateProjectDates(projectNodeId, issueNodeId, startDate, endDate, token) {
+    // First, fetch the project's field structure to get field IDs
+    const fieldsQuery = `
+        query GetProjectFields($projectId: ID!) {
+            node(id: $projectId) {
+                ... on ProjectV2 {
+                    fields(first: 50) {
+                        nodes {
+                            ... on ProjectV2Field {
+                                id
+                                name
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    `;
+
+    const fieldsData = await ghGraphQL(fieldsQuery, token, { projectId: projectNodeId });
+    const fields = fieldsData?.node?.fields?.nodes || [];
+    
+    let startFieldId = null;
+    let endFieldId = null;
+
+    for (const field of fields) {
+        if (field.name && field.name.toLowerCase().includes('start')) {
+            startFieldId = field.id;
+        } else if (field.name && field.name.toLowerCase().includes('end')) {
+            endFieldId = field.id;
+        }
+    }
+
+    if (!startFieldId || !endFieldId) {
+        throw new Error('Project does not have Start Date and End Date fields');
+    }
+
+    // Get the project item ID for this issue
+    const itemQuery = `
+        query GetProjectItem($projectId: ID!, $contentId: ID!) {
+            node(id: $projectId) {
+                ... on ProjectV2 {
+                    items(first: 100, filter: {archived: false}) {
+                        nodes {
+                            id
+                            content {
+                                ... on Issue {
+                                    id
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    `;
+
+    const itemData = await ghGraphQL(itemQuery, token, { projectId: projectNodeId, contentId: issueNodeId });
+    let projectItemId = null;
+
+    for (const item of itemData?.node?.items?.nodes || []) {
+        if (item.content?.id === issueNodeId) {
+            projectItemId = item.id;
+            break;
+        }
+    }
+
+    if (!projectItemId) {
+        throw new Error('Issue not found in project');
+    }
+
+    // Update the date fields using mutations
+    const updateMutation = `
+        mutation UpdateProjectDates(
+            $projectId: ID!
+            $itemId: ID!
+            $startFieldId: ID!
+            $endFieldId: ID!
+            $startValue: ProjectV2FieldValue!
+            $endValue: ProjectV2FieldValue!
+        ) {
+            startResult: updateProjectV2ItemFieldValue(
+                input: {
+                    projectId: $projectId
+                    itemId: $itemId
+                    fieldId: $startFieldId
+                    value: $startValue
+                }
+            ) {
+                projectV2Item {
+                    id
+                }
+            }
+            endResult: updateProjectV2ItemFieldValue(
+                input: {
+                    projectId: $projectId
+                    itemId: $itemId
+                    fieldId: $endFieldId
+                    value: $endValue
+                }
+            ) {
+                projectV2Item {
+                    id
+                }
+            }
+        }
+    `;
+
+    const variables = {
+        projectId: projectNodeId,
+        itemId: projectItemId,
+        startFieldId: startFieldId,
+        endFieldId: endFieldId,
+        startValue: { date: startDate },
+        endValue: { date: endDate },
+    };
+
+    await ghGraphQL(updateMutation, token, variables);
+}

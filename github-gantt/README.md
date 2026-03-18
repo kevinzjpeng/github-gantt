@@ -58,20 +58,22 @@ Serve the `dist/` folder with any static file host.
 
 1. Click the **⚙ Settings** button (top-right).
 2. Enter your **GitHub token** (PAT with `repo` scope).
-3. Enter the **repository** in `owner/repo` format (e.g. `octocat/hello-world`).
+3. Enter your **GitHub project URL** (e.g., `https://github.com/orgs/owner/projects/14`).
 4. Click **Load Issues**.
 
 ---
 
 ## How dates are stored
 
-Each issue's Gantt metadata is stored as a hidden HTML comment in the issue body — invisible on GitHub.com but readable by this app:
+**For Projects v2:** Issue dates are stored in the project's custom **Start Date** and **End Date** fields. These are fetched from the project when issues load and saved back to the project when you save changes. This keeps all date data centralized in one place.
+
+**For legacy support:** Gantt metadata (dependencies, progress) is still stored as a hidden HTML comment in the issue body — invisible on GitHub.com but readable by this app:
 
 ```
-<!-- GANTT_META: {"start":"2024-01-01","end":"2024-01-10","progress":30,"deps":["5","12"]} -->
+<!-- GANTT_META: {"progress":30,"deps":["5","12"]} -->
 ```
 
-Saving writes this comment back via the GitHub REST API. Nothing else in the issue body is changed.
+Saving writes this comment back via the GitHub REST API. Dates are NOT stored here anymore.
 
 ---
 
