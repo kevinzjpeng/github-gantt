@@ -860,19 +860,31 @@ async fn delete(
         return Redirect::to("/login").into_response();
     }
     let db = state.db.lock().unwrap();
-    let article_author: String = db.query_row(
+
+    // Check if article exists and get author
+    let article_author: Result<String, _> = db.query_row(
         "SELECT author FROM articles WHERE id = ?",
         [id],
         |row| row.get(0),
-    ).unwrap();
+    );
 
-    let user = current_user.as_ref().unwrap();
-    if user.role != "admin" && article_author != user.display_name {
-        return Redirect::to("/").into_response();
+    match article_author {
+        Ok(author) => {
+            let user = current_user.as_ref().unwrap();
+            if user.role != "admin" && author != user.display_name {
+                return Redirect::to("/").into_response();
+            }
+
+            // Delete article and related data
+            let _ = db.execute("DELETE FROM article_categories WHERE article_id = ?", [id]);
+            let _ = db.execute("DELETE FROM articles WHERE id = ?", [id]);
+            Redirect::to("/").into_response()
+        }
+        Err(_) => {
+            // Article doesn't exist, redirect to list
+            Redirect::to("/").into_response()
+        }
     }
-
-    db.execute("DELETE FROM articles WHERE id = ?", [id]).unwrap();
-    Redirect::to("/").into_response()
 }
 
 async fn search(
