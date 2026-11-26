@@ -1,0 +1,22 @@
+[package]
+name = "kb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.7", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pulldown-cmark = "0.10"
+askama = "0.12"
+tower-http = { version = "0.5", features = ["fs"] }
+axum-extra = { version = "0.9", features = ["cookie"] }
+bcrypt = "0.15"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.11", features = ["json"] }
+urlencoding = "2"
+image = { version = "0.24", features = ["webp"] }
+chrono = "0.4"
+regex = "1.10"

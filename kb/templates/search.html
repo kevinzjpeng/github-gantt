@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>搜索: {{ query }} - {{ site_title }}</title>
+    <script src="https://cdn.tailwindcss.com?v=2"></script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div class="container mx-auto px-4 py-6 md:py-8 max-w-6xl">
+        <header class="mb-6 md:mb-8">
+            <div class="flex flex-col gap-4 mb-6">
+                <div>
+                    <a href="/" class="text-blue-500 hover:text-blue-600 text-sm">&larr; 返回列表</a>
+                    <h1 class="text-2xl md:text-3xl font-bold text-gray-900 mt-2">搜索结果: "{{ query }}"</h1>
+                </div>
+                <div class="flex flex-wrap gap-2 items-center">
+                    <form action="/search" method="get" class="flex gap-2 flex-1 min-w-[200px]">
+                        <input type="text" name="q" value="{{ query }}" placeholder="搜索..." class="flex-1 px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm">
+                        <button type="submit" class="px-3 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 text-sm">搜索</button>
+                    </form>
+                    {% if let Some(user) = current_user %}
+                        {% if user.role == "admin" %}
+                            <a href="/admin" class="px-3 py-2 bg-purple-500 text-white rounded-lg hover:bg-purple-600 text-sm whitespace-nowrap">后台管理</a>
+                        {% endif %}
+                        <span class="text-gray-600 text-sm">{{ user.display_name }}</span>
+                        <form action="/logout" method="post" class="inline">
+                            <button type="submit" class="px-3 py-2 bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm">退出</button>
+                        </form>
+                    {% else %}
+                        <a href="/login" class="px-3 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 text-sm">登录</a>
+                    {% endif %}
+                </div>
+            </div>
+        </header>
+
+        <main>
+            {% if articles.is_empty() %}
+            <div class="text-center py-12">
+                <p class="text-gray-500 text-lg">未找到相关文章</p>
+            </div>
+            {% else %}
+            <p class="text-gray-600 mb-4">找到 {{ articles.len() }} 篇相关文章</p>
+            <div class="grid gap-4">
+                {% for article in articles %}
+                <div class="bg-white rounded-lg shadow p-4 md:p-6 hover:shadow-md transition-shadow">
+                    <h2 class="text-xl font-semibold mb-2">
+                        <a href="/article/{{ article.id }}" class="text-gray-900 hover:text-blue-600">{{ article.title }}</a>
+                    </h2>
+                    <div class="text-sm text-gray-500">
+                        <span>作者: {{ article.author }}</span>
+                        <span class="mx-2">|</span>
+                        <span>创建: {{ article.created_at }}</span>
+                        <span class="mx-2">|</span>
+                        <span>更新: {{ article.updated_at }}</span>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </main>
+    </div>
+</body>
+</html>

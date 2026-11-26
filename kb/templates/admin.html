@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>后台管理 - 知识库</title>
+    <script src="https://cdn.tailwindcss.com?v=2"></script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div class="container mx-auto px-4 py-6 md:py-8 max-w-6xl">
+        <header class="mb-6 md:mb-8">
+            <div class="flex flex-col gap-4 mb-6">
+                <h1 class="text-2xl md:text-3xl font-bold text-gray-900">后台管理</h1>
+                <div class="flex flex-wrap gap-2 items-center">
+                    <a href="/" class="px-3 py-2 bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm">返回首页</a>
+                    <span class="text-gray-600 text-sm">{{ current_user.as_ref().unwrap().display_name }}</span>
+                    <form action="/logout" method="post" class="inline">
+                        <button type="submit" class="px-3 py-2 bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm">退出</button>
+                    </form>
+                </div>
+            </div>
+        </header>
+
+        <div class="grid grid-cols-1 gap-6 md:gap-8">
+            <!-- Users Section -->
+            <div class="bg-white rounded-lg shadow p-4 md:p-6">
+                <h2 class="text-lg md:text-xl font-bold text-gray-900 mb-4">用户管理 ({{ users.len() }})</h2>
+                <div class="space-y-2">
+                    {% for user in users %}
+                    <div class="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 p-3 bg-gray-50 rounded">
+                        <div>
+                            <span class="font-medium">{{ user.display_name }}</span>
+                            <span class="text-sm text-gray-500 ml-2">@{{ user.username }}</span>
+                            {% if user.role == "admin" %}
+                                <span class="ml-2 px-2 py-1 bg-purple-100 text-purple-700 text-xs rounded">管理员</span>
+                            {% else %}
+                                <span class="ml-2 px-2 py-1 bg-gray-100 text-gray-700 text-xs rounded">用户</span>
+                            {% endif %}
+                        </div>
+                        <div class="flex gap-2">
+                            {% if user.role != "admin" %}
+                            <form action="/admin/user/{{ user.id }}/promote" method="post" class="inline">
+                                <button type="submit" class="text-sm text-purple-500 hover:text-purple-600">设为管理员</button>
+                            </form>
+                            {% else if user.id != current_user.as_ref().unwrap().id %}
+                            <form action="/admin/user/{{ user.id }}/demote" method="post" class="inline">
+                                <button type="submit" class="text-sm text-gray-500 hover:text-gray-600">取消管理员</button>
+                            </form>
+                            {% endif %}
+                            {% if user.id != current_user.as_ref().unwrap().id %}
+                            <form action="/admin/user/{{ user.id }}/delete" method="post" onsubmit="return confirm('确定删除该用户？')" class="inline">
+                                <button type="submit" class="text-sm text-red-500 hover:text-red-600">删除</button>
+                            </form>
+                            {% endif %}
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <!-- Articles Section -->
+            <div class="bg-white rounded-lg shadow p-4 md:p-6">
+                <h2 class="text-lg md:text-xl font-bold text-gray-900 mb-4">文章管理 ({{ articles.len() }})</h2>
+                <div class="space-y-2 max-h-96 overflow-y-auto">
+                    {% for article in articles %}
+                    <div class="flex justify-between items-center p-3 bg-gray-50 rounded">
+                        <div class="flex-1 min-w-0">
+                            <a href="/article/{{ article.id }}" class="font-medium text-blue-600 hover:text-blue-800 truncate block">{{ article.title }}</a>
+                            <span class="text-sm text-gray-500 ml-2">by {{ article.author }}</span>
+                            {% if !article.categories.is_empty() || !article.tags.is_empty() %}
+                            <div class="mt-1 flex flex-wrap gap-1">
+                                {% for cat in article.categories %}
+                                <span class="px-1.5 py-0.5 bg-blue-100 text-blue-700 text-xs rounded">{{ cat }}</span>
+                                {% endfor %}
+                                {% for tag in article.tags %}
+                                <span class="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">#{{ tag }}</span>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                        </div>
+                        <div class="flex gap-2">
+                            <a href="/edit/{{ article.id }}" class="text-sm text-blue-500 hover:text-blue-600">编辑</a>
+                            <form action="/delete/{{ article.id }}" method="post" onsubmit="return confirm('确定删除？')" class="inline">
+                                <button type="submit" class="text-sm text-red-500 hover:text-red-600">删除</button>
+                            </form>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

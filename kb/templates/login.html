@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>登录 - {{ site_title }}</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div class="container mx-auto px-4 py-8 max-w-md">
+        <header class="mb-6">
+            <a href="/" class="text-blue-500 hover:text-blue-600">&larr; 返回首页</a>
+        </header>
+
+        <div class="bg-white rounded-lg shadow p-8">
+            <h1 class="text-2xl font-bold text-gray-900 mb-6">登录</h1>
+
+            {% if let Some(err) = error %}
+            <div class="mb-4 p-4 bg-red-100 border border-red-400 text-red-700 rounded">
+                {{ err }}
+            </div>
+            {% endif %}
+
+            <!-- 飞书登录按钮 -->
+            <a href="/auth/feishu" class="w-full flex items-center justify-center gap-2 px-6 py-3 bg-blue-500 text-white rounded-lg hover:bg-blue-600 mb-4">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M3.89 4.49c3.91-2.64 9.59-3.27 14.33-.97 2.53 1.23 3.77 3.16 3.77 3.16s-1.71-.75-3.82-.5c-2.11.25-4.08 1.19-4.08 1.19s2.61-.25 3.57.75c.96 1 .71 2.25.71 2.25s-.75-1-2.25-1.25c-1.5-.25-3.5.5-3.5.5s1.75.25 2 .75c.25.5-.25 1-.25 1s-.75-.75-1.75-.75-2.5.5-2.5.5 1-.25 1.25.25c.25.5-.5 1-.5 1s-1.25-1-2.75-1.5c-1.5-.5-3.25-.25-3.25-.25s1.25-.5 2.25-.75c1-.25 2.25-.5 2.25-.5s-2.5-.25-4.25.25c-1.75.5-2.75 1.5-2.75 1.5s.5-1.25 1.5-2.25c1-1 2.5-2 2.5-2s-2.25.5-3.75 1.75c-1.5 1.25-2 2.75-2 2.75s.25-1.5 1-2.75c.75-1.25 2-2.25 2-2.25z"/>
+                </svg>
+                使用飞书登录
+            </a>
+
+            <div class="relative my-6">
+                <div class="absolute inset-0 flex items-center">
+                    <div class="w-full border-t border-gray-300"></div>
+                </div>
+                <div class="relative flex justify-center text-sm">
+                    <span class="px-2 bg-white text-gray-500">或使用账号密码登录</span>
+                </div>
+            </div>
+
+            <form action="/login" method="post">
+                <div class="mb-4">
+                    <label for="username" class="block text-sm font-medium text-gray-700 mb-2">用户名</label>
+                    <input type="text" id="username" name="username" required class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+                </div>
+                <div class="mb-6">
+                    <label for="password" class="block text-sm font-medium text-gray-700 mb-2">密码</label>
+                    <input type="password" id="password" name="password" required class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+                </div>
+                <button type="submit" class="w-full px-6 py-2 bg-gray-800 text-white rounded-lg hover:bg-gray-900">登录</button>
+            </form>
+
+            <div class="mt-4 text-center">
+                <span class="text-gray-600">还没有账号？</span>
+                <a href="/register" class="text-blue-500 hover:text-blue-600">注册</a>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

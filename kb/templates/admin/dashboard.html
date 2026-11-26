@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>仪表盘 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-gray-100">
+    <!-- Mobile sidebar overlay -->
+    <div id="sidebar-overlay" class="fixed inset-0 bg-black/50 z-30 hidden md:hidden" onclick="toggleSidebar()"></div>
+
+    <div class="flex h-screen">
+        <aside id="sidebar" class="fixed md:static inset-y-0 left-0 w-64 bg-gray-800 text-white flex-shrink-0 z-40 transform -translate-x-full md:translate-x-0 transition-transform duration-200">
+            <div class="p-4 border-b border-gray-700 flex justify-between items-center">
+                <h1 class="text-xl font-bold">知识库管理</h1>
+                <button onclick="toggleSidebar()" class="md:hidden text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
+            </div>
+            <nav class="mt-4 overflow-y-auto h-[calc(100vh-64px)]">
+                <a href="/admin" class="block px-4 py-3 bg-gray-700">📊 仪表盘</a>
+                <a href="/admin/users" class="block px-4 py-3 hover:bg-gray-700">👥 用户管理</a>
+                <a href="/admin/roles" class="block px-4 py-3 hover:bg-gray-700">🔐 角色管理</a>
+                <a href="/admin/articles" class="block px-4 py-3 hover:bg-gray-700">📝 文章管理</a>
+                <a href="/admin/categories" class="block px-4 py-3 hover:bg-gray-700">📁 分类管理</a>
+                <a href="/admin/media" class="block px-4 py-3 hover:bg-gray-700">🖼️ 媒体管理</a>
+                <a href="/admin/settings" class="block px-4 py-3 hover:bg-gray-700">⚙️ 系统设置</a>
+                <hr class="my-4 border-gray-700">
+                <a href="/" class="block px-4 py-3 hover:bg-gray-700">🏠 返回首页</a>
+                <form action="/logout" method="post">
+                    <button type="submit" class="block w-full text-left px-4 py-3 hover:bg-gray-700">🚪 退出登录</button>
+                </form>
+            </nav>
+        </aside>
+
+        <main class="flex-1 overflow-auto">
+            <header class="bg-white shadow-sm border-b sticky top-0 z-20">
+                <div class="px-4 md:px-6 py-4 flex justify-between items-center">
+                    <div class="flex items-center gap-3">
+                        <button onclick="toggleSidebar()" class="md:hidden text-gray-600 hover:text-gray-900 text-2xl leading-none">&#9776;</button>
+                        <h2 class="text-lg md:text-xl font-semibold text-gray-800">仪表盘</h2>
+                    </div>
+                    {% if let Some(user) = current_user %}
+                    <span class="text-gray-600 text-sm hidden sm:inline">{{ user.display_name }}</span>
+                    {% endif %}
+                </div>
+            </header>
+            <div class="p-4 md:p-6">
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6 mb-6 md:mb-8">
+                    <div class="bg-white rounded-lg shadow p-4 md:p-6">
+                        <div class="flex items-center">
+                            <div class="p-3 rounded-full bg-blue-100 text-blue-600 text-2xl">👥</div>
+                            <div class="ml-4">
+                                <p class="text-sm text-gray-500">总用户数</p>
+                                <p class="text-2xl font-bold text-gray-900">{{ user_count }}</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-white rounded-lg shadow p-6">
+                        <div class="flex items-center">
+                            <div class="p-3 rounded-full bg-green-100 text-green-600 text-2xl">📝</div>
+                            <div class="ml-4">
+                                <p class="text-sm text-gray-500">文章总数</p>
+                                <p class="text-2xl font-bold text-gray-900">{{ article_count }}</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-white rounded-lg shadow p-6">
+                        <div class="flex items-center">
+                            <div class="p-3 rounded-full bg-yellow-100 text-yellow-600 text-2xl">📁</div>
+                            <div class="ml-4">
+                                <p class="text-sm text-gray-500">分类数</p>
+                                <p class="text-2xl font-bold text-gray-900">{{ category_count }}</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-white rounded-lg shadow p-6">
+                        <div class="flex items-center">
+                            <div class="p-3 rounded-full bg-purple-100 text-purple-600 text-2xl">🔐</div>
+                            <div class="ml-4">
+                                <p class="text-sm text-gray-500">角色数</p>
+                                <p class="text-2xl font-bold text-gray-900">{{ role_count }}</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+    <script>
+    function toggleSidebar() {
+        const sidebar = document.getElementById('sidebar');
+        const overlay = document.getElementById('sidebar-overlay');
+        sidebar.classList.toggle('-translate-x-full');
+        overlay.classList.toggle('hidden');
+    }
+    </script>
+</body>
+</html>

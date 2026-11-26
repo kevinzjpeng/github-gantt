@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>角色管理 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-gray-100">
+    <!-- Mobile sidebar overlay -->
+    <div id="sidebar-overlay" class="fixed inset-0 bg-black/50 z-30 hidden md:hidden" onclick="toggleSidebar()"></div>
+    <div class="flex h-screen">
+        <aside id="sidebar" class="fixed md:static inset-y-0 left-0 w-64 bg-gray-800 text-white flex-shrink-0 z-40 transform -translate-x-full md:translate-x-0 transition-transform duration-200">
+            <div class="p-4 border-b border-gray-700 flex justify-between items-center">
+                <h1 class="text-xl font-bold">知识库管理</h1>
+                <button onclick="toggleSidebar()" class="md:hidden text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
+            </div>
+            <nav class="mt-4 overflow-y-auto h-[calc(100vh-64px)]">
+                <a href="/admin" class="block px-4 py-3 hover:bg-gray-700">📊 仪表盘</a>
+                <a href="/admin/users" class="block px-4 py-3 hover:bg-gray-700">👥 用户管理</a>
+                <a href="/admin/roles" class="block px-4 py-3 bg-gray-700">🔐 角色管理</a>
+                <a href="/admin/articles" class="block px-4 py-3 hover:bg-gray-700">📝 文章管理</a>
+                <a href="/admin/categories" class="block px-4 py-3 hover:bg-gray-700">📁 分类管理</a>
+                <a href="/admin/media" class="block px-4 py-3 hover:bg-gray-700">🖼️ 媒体管理</a>
+                <a href="/admin/settings" class="block px-4 py-3 hover:bg-gray-700">⚙️ 系统设置</a>
+                <hr class="my-4 border-gray-700">
+                <a href="/" class="block px-4 py-3 hover:bg-gray-700">🏠 返回首页</a>
+                <form action="/logout" method="post">
+                    <button type="submit" class="block w-full text-left px-4 py-3 hover:bg-gray-700">🚪 退出登录</button>
+                </form>
+            </nav>
+        </aside>
+
+        <main class="flex-1 overflow-auto">
+            <header class="bg-white shadow-sm border-b sticky top-0 z-20">
+                <div class="px-4 md:px-6 py-4 flex justify-between items-center">
+                    <div class="flex items-center gap-3">
+                        <button onclick="toggleSidebar()" class="md:hidden text-gray-600 hover:text-gray-900 text-2xl leading-none">&#9776;</button>
+                        <h2 class="text-lg md:text-xl font-semibold text-gray-800">角色管理</h2>
+                    </div>
+                    {% if let Some(user) = current_user %}
+                    <span class="text-gray-600 text-sm hidden sm:inline">{{ user.display_name }}</span>
+                    {% endif %}
+                </div>
+            </header>
+            <div class="p-4 md:p-6">
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <div class="bg-white rounded-lg shadow">
+                        <div class="p-6 border-b">
+                            <h3 class="text-lg font-semibold text-gray-900">创建新角色</h3>
+                        </div>
+                        <form action="/admin/role" method="post" class="p-6 space-y-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">角色名称</label>
+                                <input type="text" name="name" required class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="例如：content_manager">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">描述</label>
+                                <input type="text" name="description" class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="例如：内容管理员">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">权限</label>
+                                <div class="space-y-2 max-h-64 overflow-y-auto border border-gray-300 rounded-md p-3">
+                                    <div class="text-xs font-semibold text-gray-500 uppercase mb-2">文章管理</div>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="article:read" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">查看文章</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="article:write" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">创建/编辑文章</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="article:delete" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">删除文章</span>
+                                    </label>
+
+                                    <div class="text-xs font-semibold text-gray-500 uppercase mb-2 mt-4">分类管理</div>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="category:read" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">查看分类</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="category:write" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">创建/编辑分类</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="category:delete" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">删除分类</span>
+                                    </label>
+
+                                    <div class="text-xs font-semibold text-gray-500 uppercase mb-2 mt-4">用户管理</div>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="user:read" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">查看用户</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="user:write" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">创建/编辑用户</span>
+                                    </label>
+                                    <label class="flex items-center">
+                                        <input type="checkbox" name="permissions" value="user:delete" class="h-4 w-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="ml-2 text-sm text-gray-700">删除用户</span>
+                                    </label>
+                                </div>
+                            </div>
+                            <button type="submit" class="w-full px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">创建角色</button>
+                        </form>
+                    </div>
+
+                    <div class="lg:col-span-2 bg-white rounded-lg shadow">
+                        <div class="p-6 border-b">
+                            <h3 class="text-lg font-semibold text-gray-900">角色列表 (共 {{ roles.len() }} 个)</h3>
+                        </div>
+                        <div class="divide-y divide-gray-200">
+                            {% for role in roles %}
+                            <div class="p-6">
+                                <div class="flex justify-between items-start">
+                                    <div>
+                                        <h4 class="text-lg font-medium text-gray-900">{{ role.name }}</h4>
+                                        <p class="text-sm text-gray-500 mt-1">{{ role.description }}</p>
+                                        <div class="mt-2 flex flex-wrap gap-1">
+                                            {% for perm in role.permissions.split(',') %}
+                                            {% if !perm.is_empty() %}
+                                            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-800">{{ perm }}</span>
+                                            {% endif %}
+                                            {% endfor %}
+                                        </div>
+                                    </div>
+                                    <div>
+                                        {% if role.name != "admin" && role.name != "editor" && role.name != "viewer" %}
+                                        <form action="/admin/role/{{ role.id }}/delete" method="post" onsubmit="return confirm('确定删除该角色？')">
+                                            <button type="submit" class="text-red-600 hover:text-red-900 text-sm">删除</button>
+                                        </form>
+                                        {% else %}
+                                        <span class="text-xs text-gray-400">系统角色</span>
+                                        {% endif %}
+                                    </div>
+                                </div>
+                            </div>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script>
+    function toggleSidebar() {
+        const sidebar = document.getElementById('sidebar');
+        const overlay = document.getElementById('sidebar-overlay');
+        sidebar.classList.toggle('-translate-x-full');
+        overlay.classList.toggle('hidden');
+    }
+    </script>
+</body>
+</html>

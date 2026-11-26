@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>{{ article.title }} - {{ site_title }}</title>
+    <script src="https://cdn.tailwindcss.com?v=2"></script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+        .prose { max-width: none; }
+        .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 { margin-top: 1.5em; margin-bottom: 0.5em; font-weight: 600; }
+        .prose h1 { font-size: 2em; }
+        .prose h2 { font-size: 1.5em; }
+        .prose h3 { font-size: 1.25em; }
+        .prose p { margin: 1em 0; line-height: 1.75; }
+        .prose ul, .prose ol { margin: 1em 0; padding-left: 2em; }
+        .prose li { margin: 0.25em 0; }
+        .prose code { background: #f3f4f6; padding: 0.2em 0.4em; border-radius: 0.25em; font-size: 0.875em; }
+        .prose pre { background: #1f2937; color: #f9fafb; padding: 1em; border-radius: 0.5em; overflow-x: auto; margin: 1em 0; }
+        .prose pre code { background: none; padding: 0; color: inherit; }
+        .prose blockquote { border-left: 4px solid #e5e7eb; padding-left: 1em; margin: 1em 0; color: #6b7280; }
+        .prose a { color: #3b82f6; text-decoration: underline; }
+        .prose table { border-collapse: collapse; width: 100%; margin: 1em 0; display: block; overflow-x: auto; }
+        .prose th, .prose td { border: 1px solid #e5e7eb; padding: 0.5em 1em; text-align: left; }
+        .prose th { background: #f9fafb; font-weight: 600; }
+        .prose img { max-width: 100%; height: auto; }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div class="container mx-auto px-4 py-6 md:py-8 max-w-4xl">
+        <header class="mb-4 md:mb-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+            <a href="/" class="text-blue-500 hover:text-blue-600 text-sm">&larr; 返回列表</a>
+            <div class="flex flex-wrap gap-2 items-center">
+                {% if let Some(user) = current_user %}
+                    {% if user.role == "admin" %}
+                        <a href="/admin" class="px-3 py-1.5 bg-purple-500 text-white rounded-lg hover:bg-purple-600 text-sm">后台管理</a>
+                    {% endif %}
+                    <span class="text-gray-600 text-sm">{{ user.display_name }}</span>
+                    <form action="/logout" method="post" class="inline">
+                        <button type="submit" class="px-3 py-1.5 bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm">退出</button>
+                    </form>
+                {% else %}
+                    <a href="/login" class="px-3 py-1.5 bg-blue-500 text-white rounded-lg hover:bg-blue-600 text-sm">登录</a>
+                {% endif %}
+            </div>
+        </header>
+
+        <article class="bg-white rounded-lg shadow p-4 md:p-8">
+            <h1 class="text-2xl md:text-3xl font-bold text-gray-900 mb-4">{{ article.title }}</h1>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs md:text-sm text-gray-500 mb-6 pb-6 border-b">
+                <a href="/author/{{ article.author }}" class="flex items-center">
+                    {% if let Some(avatar) = article.author_avatar_url %}
+                    <img src="{{ avatar }}" alt="{{ article.author }}" class="w-6 h-6 md:w-8 md:h-8 rounded-full mr-1 md:mr-2">
+                    {% else %}
+                    <div class="w-6 h-6 md:w-8 md:h-8 rounded-full bg-gray-300 mr-1 md:mr-2 flex items-center justify-center text-gray-600 font-semibold text-xs md:text-sm">{{ article.author.chars().next().unwrap_or('?') }}</div>
+                    {% endif %}
+                </a>
+                <a href="/author/{{ article.author }}" class="text-gray-700 hover:text-blue-600">{{ article.author }}</a>
+                <span class="text-gray-300">|</span>
+                <span>{{ article.created_at }}</span>
+                {% if can_edit %}
+                    <span class="text-gray-300">|</span>
+                    <a href="/edit/{{ article.id }}" class="text-blue-500 hover:text-blue-600">编辑</a>
+                    <span class="text-gray-300">|</span>
+                    <form action="/delete/{{ article.id }}" method="post" onsubmit="return confirm('确定删除这篇文章吗？')" class="inline">
+                        <button type="submit" class="text-red-500 hover:text-red-600">删除</button>
+                    </form>
+                {% endif %}
+            </div>
+            {% if !article.categories.is_empty() || !article.tags.is_empty() %}
+            <div class="mb-6 flex flex-wrap gap-2">
+                {% for cat in article.categories %}
+                <span class="px-2 py-1 bg-blue-100 text-blue-700 text-sm rounded">{{ cat }}</span>
+                {% endfor %}
+                {% for tag in article.tags %}
+                <span class="px-2 py-1 bg-green-100 text-green-700 text-sm rounded">#{{ tag }}</span>
+                {% endfor %}
+            </div>
+            {% endif %}
+            <div class="prose">
+                {{ html_content|safe }}
+            </div>
+        </article>
+    </div>
+</body>
+</html>

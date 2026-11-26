@@ -1,0 +1,20 @@
+[Unit]
+Description=Knowledge Base Website
+After=network.target
+
+[Service]
+Type=simple
+User=bbot
+WorkingDirectory=/home/bbot/projects/kb
+Environment=PATH=/home/bbot/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=FEISHU_APP_ID=your_app_id
+Environment=FEISHU_APP_SECRET=your_app_secret
+Environment=FEISHU_REDIRECT_URI=https://kb.techxartisan.com/auth/feishu/callback
+ExecStart=/home/bbot/.cargo/bin/cargo run --release
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
