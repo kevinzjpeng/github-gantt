@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MCP 设置 - 知识库</title>
+    <script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-gray-50">
+    <div class="container mx-auto px-4 py-6 max-w-3xl">
+        <!-- Header -->
+        <header class="mb-6 flex justify-between items-center">
+            <div class="flex items-center gap-3">
+                <a href="/" class="p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
+                    </svg>
+                </a>
+                <h1 class="text-2xl font-bold text-gray-900">🤖 MCP 设置</h1>
+            </div>
+            {% if let Some(user) = current_user %}
+                <div class="flex items-center gap-2 px-3 py-2 bg-white border border-gray-200 rounded-xl">
+                    <div class="w-7 h-7 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold">
+                        {{ user.display_name.chars().next().unwrap_or('?') }}
+                    </div>
+                    <span class="text-gray-700 text-sm font-medium">{{ user.display_name }}</span>
+                </div>
+            {% endif %}
+        </header>
+
+        <div class="space-y-6">
+            <!-- Token Section -->
+            <div class="bg-white rounded-lg shadow p-6">
+                <h3 class="text-lg font-semibold text-gray-900 mb-2">MCP Token</h3>
+                <p class="text-sm text-gray-500 mb-4">使用此 Token 配置 MCP 客户端（如 Claude Code、Cursor 等），让 AI 助手直接操作知识库文章。</p>
+
+                {% if let Some(token) = mcp_token %}
+                <div class="space-y-3">
+                    <div class="flex items-center gap-2">
+                        <code id="token-display" class="flex-1 px-3 py-2 bg-gray-100 border border-gray-200 rounded-lg text-sm font-mono break-all">{{ token }}</code>
+                        <button onclick="copyToken()" class="px-3 py-2 bg-gray-100 border border-gray-200 rounded-lg text-sm hover:bg-gray-200 transition-colors" title="复制">📋</button>
+                    </div>
+                    <form action="/profile/mcp/regenerate" method="post" onsubmit="return confirm('确定要重新生成 Token 吗？旧 Token 将立即失效。')">
+                        <button type="submit" class="px-4 py-2 bg-yellow-500 text-white rounded-lg hover:bg-yellow-600 text-sm">🔄 重新生成 Token</button>
+                    </form>
+                </div>
+                {% else %}
+                <form action="/profile/mcp/generate" method="post">
+                    <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm">✨ 生成 MCP Token</button>
+                </form>
+                {% endif %}
+            </div>
+
+            <!-- Usage Guide -->
+            <div class="bg-white rounded-lg shadow p-6">
+                <h3 class="text-lg font-semibold text-gray-900 mb-4">📖 使用方法</h3>
+
+                <div class="space-y-4 text-sm text-gray-600">
+                    <div>
+                        <h4 class="font-medium text-gray-800 mb-2">Agent 配置</h4>
+                        <p class="mb-2">在你的 AI Agent 中配置 MCP 连接（如 Claude Code、Cursor、Cline 等）：</p>
+                        <pre class="bg-gray-900 text-gray-100 p-4 rounded-lg overflow-x-auto text-xs"><code>{
+  "mcpServers": {
+    "kb": {
+      "type": "http",
+      "url": "https://kb.techxartisan.com/api/mcp",
+      "headers": {
+        "Authorization": "Bearer {% if let Some(token) = mcp_token %}{{ token }}{% else %}YOUR_TOKEN_HERE{% endif %}"
+      }
+    }
+  }
+}</code></pre>
+                    </div>
+
+                    <div>
+                        <h4 class="font-medium text-gray-800 mb-2">可用工具</h4>
+                        <table class="w-full border-collapse border border-gray-200 text-xs">
+                            <thead>
+                                <tr class="bg-gray-50">
+                                    <th class="border border-gray-200 px-3 py-2 text-left">工具名称</th>
+                                    <th class="border border-gray-200 px-3 py-2 text-left">说明</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">list_articles</td><td class="border border-gray-200 px-3 py-2">列出文章（支持分页）</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">get_article</td><td class="border border-gray-200 px-3 py-2">获取单篇文章详情</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">create_article</td><td class="border border-gray-200 px-3 py-2">创建新文章</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">update_article</td><td class="border border-gray-200 px-3 py-2">更新现有文章</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">delete_article</td><td class="border border-gray-200 px-3 py-2">删除文章</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">search_articles</td><td class="border border-gray-200 px-3 py-2">搜索文章</td></tr>
+                                <tr><td class="border border-gray-200 px-3 py-2 font-mono">list_categories</td><td class="border border-gray-200 px-3 py-2">列出所有分类</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div>
+                        <h4 class="font-medium text-gray-800 mb-2">权限说明</h4>
+                        <ul class="list-disc list-inside space-y-1">
+                            <li>Token 绑定了你的用户身份，创建的文章作者为你的显示名称</li>
+                            <li>你可以编辑和删除自己创建的文章</li>
+                            <li>管理员可以操作所有文章</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Agent Prompt -->
+            {% if let Some(token) = mcp_token %}
+            <div class="bg-white rounded-lg shadow p-6">
+                <h3 class="text-lg font-semibold text-gray-900 mb-4">🤖 Agent 提示词</h3>
+                <p class="text-sm text-gray-500 mb-4">将此提示词提供给 AI Agent，让它知道如何连接和操作知识库：</p>
+
+                <div class="relative">
+                    <pre id="agent-prompt" class="bg-gray-900 text-gray-100 p-4 rounded-lg overflow-x-auto text-xs leading-relaxed"><code>你可以通过 MCP 工具连接到一个企业知识库系统。
+
+## MCP 连接配置
+
+配置类型: HTTP MCP Server
+URL: https://kb.techxartisan.com/api/mcp
+认证方式: Bearer Token
+
+.mcp.json 配置:
+{
+  "mcpServers": {
+    "kb": {
+      "type": "http",
+      "url": "https://kb.techxartisan.com/api/mcp",
+      "headers": {
+        "Authorization": "Bearer {{ mcp_token.as_ref().unwrap() }}"
+      }
+    }
+  }
+}
+
+## 可用工具
+
+1. list_articles(limit: number, offset: number) - 列出文章，支持分页
+2. get_article(id: number) - 获取单篇文章详情
+3. create_article(title: string, content: string, categories: string[]) - 创建新文章
+4. update_article(id: number, title: string, content: string, categories: string[]) - 更新文章
+5. delete_article(id: number) - 删除文章
+6. search_articles(query: string) - 搜索文章
+7. list_categories() - 列出所有分类
+
+## 使用规范
+
+- 创建/更新文章时使用 Markdown 格式
+- 可以指定多个分类
+- 你可以操作自己创建的文章，管理员可以操作所有文章
+- 搜索支持标题和内容
+- 文章创建后作者会自动设置为你的显示名称
+
+## 示例
+
+用户："帮我创建一篇关于 ESP32 开发的文章"
+你应该：
+1. 使用 create_article 工具
+2. 提供标题、Markdown 内容、分类（如 ["嵌入式开发", "ESP32"]）
+3. 内容应该详细、结构化
+
+用户："查找所有关于 KVM 的文章"
+你应该：
+1. 使用 search_articles 工具
+2. 搜索关键词 "KVM"
+3. 整理并展示结果</code></pre>
+                    <button onclick="copyAgentPrompt()" class="absolute top-2 right-2 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white text-xs rounded transition-colors">📋 复制</button>
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <script>
+    function copyToken() {
+        const token = document.getElementById('token-display').textContent;
+        navigator.clipboard.writeText(token).then(() => {
+            alert('Token 已复制到剪贴板');
+        }).catch(() => {
+            const textarea = document.createElement('textarea');
+            textarea.value = token;
+            document.body.appendChild(textarea);
+            textarea.select();
+            document.execCommand('copy');
+            document.body.removeChild(textarea);
+            alert('Token 已复制到剪贴板');
+        });
+    }
+
+    function copyAgentPrompt() {
+        const prompt = document.getElementById('agent-prompt').textContent;
+        navigator.clipboard.writeText(prompt).then(() => {
+            alert('Agent 提示词已复制到剪贴板');
+        }).catch(() => {
+            const textarea = document.createElement('textarea');
+            textarea.value = prompt;
+            document.body.appendChild(textarea);
+            textarea.select();
+            document.execCommand('copy');
+            document.body.removeChild(textarea);
+            alert('Agent 提示词已复制到剪贴板');
+        });
+    }
+    </script>
+</body>
+</html>

@@ -3,8 +3,16 @@ name = "kb"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "kb"
+path = "src/main.rs"
+
+[[bin]]
+name = "kb-mcp"
+path = "src/mcp.rs"
+
 [dependencies]
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.7", features = ["multipart", "form"] }
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,3 +28,4 @@ urlencoding = "2"
 image = { version = "0.24", features = ["webp"] }
 chrono = "0.4"
 regex = "1.10"
+base64 = "0.21"
