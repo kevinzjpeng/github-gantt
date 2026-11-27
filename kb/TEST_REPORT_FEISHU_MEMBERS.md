@@ -104,9 +104,60 @@ Not exercised locally:
 - The untouched working database was re-checked afterwards: `users=1, projects=0, tasks=0, members=0, version=3`.
 - The pre-existing local instance `./target/release/kb` (PID 70727, port 8080) was left running and was never sent a request.
 
-## Remaining Steps
+## Production Deployment (2026-11-28)
 
-1. Confirm the interpretation: 全部飞书通讯录成员 = 每个项目的成员 (no per-project selection).
-2. Run the Feishu sync once on the deployment host to close the two PENDING checks.
-3. Commit the change set separately from the earlier task-management work.
-4. Production deployment only on explicit approval.
+Deployed to `kb.techxartisan.com` on the `bbot@xian` host.
+
+| Item | Value |
+| --- | --- |
+| Working tree on host | `/home/bbot/projects/kb` — not a git repository, so the change was delivered by `rsync --checksum` |
+| Files transferred | `src/main.rs`, `src/db.rs`, `src/tasks.rs`, 17 templates under `templates/` |
+| Files already identical | `src/mcp.rs`, `Cargo.toml`, `Cargo.lock` (rsync listed nothing to send) |
+| Post-sync hash check | `src/main.rs a83eb27d…`, `src/db.rs 9407d266…`, `src/tasks.rs 24a6610d…` — byte-identical to the committed tree |
+| Build | `cargo build --release` → `Finished release profile in 26.13s`, exit 0 |
+| Tests on host | `cargo test --release` → `23 passed; 0 failed`, exit 0 |
+| Pre-deploy snapshot | `~/projects/kb/backups/kb.pre-task-deploy-20261127_224631.db` (1,015,808 bytes, python `sqlite3.backup`, consistent online copy) |
+| Service | `systemctl --user restart kb` → `active`, new PID 945168, listening on `0.0.0.0:46000` |
+
+`deploy.sh` was deliberately not executed. It writes `/etc/systemd/system/kb.service` with `FEISHU_APP_ID=your_app_id` placeholders and restarts that system unit, while production actually runs the **user** unit `~/.config/systemd/user/kb.service` (`KB_PORT=46000`, real Feishu credentials, placeholder count `0`). Running it would have shadowed the live service with a credential-less duplicate.
+
+### Migration result on production data
+
+Dry run first, against a copy of the real `kb.db`:
+
+```
+Backfilled 156 Feishu project memberships
+Database ready: version=4, users=14, articles=145, projects=12, tasks=0
+```
+
+Same two lines appeared in the live journal after the restart. Database state after the upgrade:
+
+```
+version=4  users=14  feishu_users=13  projects=12  articles=145
+members_total=168  owners=12  member_role_rows=156
+projects_without_any_member=0
+feishu_user_missing_from_a_project=0
+member_counts_per_project=[14, 14, 14, 14, 14]
+```
+
+That is the rule exactly: 12 projects × 13 Feishu accounts = 156 `member` rows, plus the owner row each previously ownerless project received from the stage-1 backfill. No article or user was lost.
+
+### Live HTTP checks
+
+| Request | Result |
+| --- | --- |
+| `https://kb.techxartisan.com/` | 303 |
+| `https://kb.techxartisan.com/login` | 200, in-app browser rendered 登录 - TxA企业知识库 with the Feishu login button |
+| `/admin/tasks`, `/admin/tasks/1` | 303 → `/login` (route exists, gated) |
+| `/admin/projects`, `/admin/users` | 303 → `/` (route exists, gated) |
+| `/admin/definitely-not-a-route` | 404 (contrast: unknown paths do not redirect) |
+
+## Follow-ups
+
+1. Commit split is done: `0aa40e6` MCP, `b4f508d` backup/ops, `8e8e5d9` task management, `c3e068e` Feishu membership rule. `main` is 7 commits ahead of `origin/main` — not pushed, awaiting approval.
+2. Left uncommitted on purpose: `kb/.mcp.json`, `kb/mcp-config.json` (local SSH client config), `kb/check_db.py`, `kb/check_article_images.py`, `kb/convert_all_images_to_webp.py`, `.DS_Store`.
+3. PENDING — click 同步飞书用户 once in production to close the live-sync path (the host has real credentials, so the button now works end to end).
+4. Fix `deploy.sh` to target the user unit and `KB_PORT=46000`, and read Feishu credentials from an `EnvironmentFile` instead of inlining them.
+5. `src/main.rs:1524` and `src/main.rs:1559` log full Feishu `app_access_token` / `user_access_token` responses to the journal, so live tokens are readable via `journalctl --user -u kb`. Worth turning into a redacted log line.
+6. Rollback: restore `backups/kb.pre-task-deploy-20261127_224631.db`, check out `8e8e5d9`, `cargo build --release`, `systemctl --user restart kb`.
+
