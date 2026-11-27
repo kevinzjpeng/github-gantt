@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub 同步 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-gray-100">
+    <!-- Mobile sidebar overlay -->
+    <div id="sidebar-overlay" class="fixed inset-0 bg-black/50 z-30 hidden md:hidden" onclick="toggleSidebar()"></div>
+    <div class="flex h-screen">
+                <aside id="sidebar" class="fixed md:static inset-y-0 left-0 w-64 bg-gray-800 text-white flex-shrink-0 z-40 transform -translate-x-full md:translate-x-0 transition-transform duration-200">
+            <div class="p-4 border-b border-gray-700 flex justify-between items-center">
+                <h1 class="text-xl font-bold">知识库管理</h1>
+                <button onclick="toggleSidebar()" class="md:hidden text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
+            </div>
+            <nav class="mt-4 overflow-y-auto h-[calc(100vh-64px)]">
+                <!-- 内容管理 -->
+                <div class="sidebar-section">
+                    <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('content')">
+                        <span class="flex items-center gap-2">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                            <span>📄 内容管理</span>
+                        </span>
+                        <svg id="content-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                    </button>
+                    <div id="content-section" class="sidebar-section-content">
+                        <a href="/admin/articles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">📝 文章管理</a>
+                        <a href="/admin/categories" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">📁 分类管理</a>
+                        <a href="/admin/media" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🖼️ 媒体管理</a>
+                    </div>
+                </div>
+
+                <!-- 系统管理 -->
+                <div class="sidebar-section">
+                    <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('system')">
+                        <span class="flex items-center gap-2">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                            <span>⚙️ 系统管理</span>
+                        </span>
+                        <svg id="system-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                    </button>
+                    <div id="system-section" class="sidebar-section-content">
+                        <a href="/admin/users" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">👥 用户管理</a>
+                        <a href="/admin/roles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🔐 角色管理</a>
+                        <a href="/admin/settings" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">⚙️ 系统设置</a>
+                        <a href="/admin/backups" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">💾 备份管理</a>
+                        <a href="/admin/github" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 bg-gray-700 text-white text-sm">🐙 GitHub 同步</a>
+                        <a href="/admin/mcp" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🤖 MCP 设置</a>
+                    </div>
+                </div>
+
+                <hr class="my-4 border-gray-700">
+                <a href="/projects" class="block px-4 py-3 hover:bg-gray-700">📋 任务管理</a>
+                <a href="/" class="block px-4 py-3 hover:bg-gray-700">🏠 返回首页</a>
+                <form action="/logout" method="post">
+                    <button type="submit" class="block w-full text-left px-4 py-3 hover:bg-gray-700">🚪 退出登录</button>
+                </form>
+            </nav>
+        </aside>
+
+        <main class="flex-1 overflow-auto">
+            <header class="bg-white shadow-sm border-b sticky top-0 z-20">
+                <div class="px-4 md:px-6 py-4 flex justify-between items-center">
+                    <div class="flex items-center gap-3">
+                        <button onclick="toggleSidebar()" class="md:hidden text-gray-600 hover:text-gray-900 text-2xl leading-none">&#9776;</button>
+                        <h2 class="text-lg md:text-xl font-semibold text-gray-800">GitHub 同步</h2>
+                    </div>
+                    <div class="flex items-center gap-4">
+                        <form action="/admin/github/sync" method="post">
+                            {% if let Some(token) = csrf_token %}
+                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                            {% endif %}
+                            <button type="submit" class="px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 text-sm">🔄 同步全部仓库</button>
+                        </form>
+                        {% if let Some(user) = current_user %}
+                        <span class="text-gray-600 text-sm hidden sm:inline">{{ user.display_name }}</span>
+                        {% endif %}
+                    </div>
+                </div>
+            </header>
+
+            <div class="p-4 md:p-6">
+                {% if let Some(message) = notice %}
+                <div class="mb-6 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">{{ message }}</div>
+                {% endif %}
+
+                <!-- Connectors -->
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <h3 class="text-lg font-semibold text-gray-900 mb-1">GitHub 连接器</h3>
+                    <p class="text-sm text-gray-500 mb-4">令牌只保存在服务器数据库里，页面只显示掩码，日志也不会写出。留空表示只读公开仓库。</p>
+                    <form action="/admin/github/connectors" method="post" class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-5">
+                        {% if let Some(token) = csrf_token %}
+                        <input type="hidden" name="csrf_token" value="{{ token }}">
+                        {% endif %}
+                        <input type="text" name="name" required placeholder="连接器名称，例如 公司 GitHub" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <input type="text" name="base_url" placeholder="API 地址，默认 https://api.github.com" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <input type="password" name="token" autocomplete="off" placeholder="Personal Access Token（可留空）" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm">添加并测试</button>
+                    </form>
+
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">名称</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">API 地址</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">令牌</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">账号</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">仓库</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">状态</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">最近检查</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                {% for connector in connectors %}
+                                <tr>
+                                    <td class="px-4 py-3 text-sm font-medium text-gray-900">{{ connector.name }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500 break-all">{{ connector.base_url }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{{ connector.token_mask }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">
+                                        {% if let Some(login) = connector.account_login %}{{ login }}{% else %}-{% endif %}
+                                        {% if let Some(error) = connector.last_error %}
+                                        <div class="text-xs text-red-600 break-all">{{ error }}</div>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{{ connector.repo_count }}</td>
+                                    <td class="px-4 py-3 text-sm">
+                                        {% if connector.enabled %}
+                                        <span class="px-2 py-0.5 rounded-full bg-green-100 text-green-700 text-xs">启用</span>
+                                        {% else %}
+                                        <span class="px-2 py-0.5 rounded-full bg-gray-200 text-gray-600 text-xs">停用</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">
+                                        {% if let Some(stamp) = connector.last_checked_at %}{{ stamp }}{% else %}未检查{% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm font-medium whitespace-nowrap">
+                                        <form action="/admin/github/connectors/{{ connector.id }}/test" method="post" class="inline">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-blue-600 hover:text-blue-900">测试</button>
+                                        </form>
+                                        <form action="/admin/github/connectors/{{ connector.id }}/toggle" method="post" class="inline">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-amber-600 hover:text-amber-900">{% if connector.enabled %}停用{% else %}启用{% endif %}</button>
+                                        </form>
+                                        <form action="/admin/github/connectors/{{ connector.id }}/delete" method="post" class="inline" onsubmit="return confirm('删除该连接器？已导入的任务会保留。')">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-red-600 hover:text-red-900">删除</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if connectors.is_empty() %}
+                    <div class="text-center py-8 text-gray-500 text-sm">还没有连接器，先添加一个 GitHub 令牌</div>
+                    {% endif %}
+
+                    {% for connector in connectors %}
+                    <form action="/admin/github/connectors/{{ connector.id }}/token" method="post" class="mt-3 flex flex-col sm:flex-row sm:items-center gap-2 text-sm">
+                        {% if let Some(token) = csrf_token %}
+                        <input type="hidden" name="csrf_token" value="{{ token }}">
+                        {% endif %}
+                        <span class="text-gray-600">更新「{{ connector.name }}」令牌：</span>
+                        <input type="password" name="token" autocomplete="off" placeholder="留空保持不变" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <button type="submit" class="px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700">保存新令牌</button>
+                    </form>
+                    {% endfor %}
+                </div>
+
+                <!-- Watched repositories -->
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <h3 class="text-lg font-semibold text-gray-900 mb-1">观察的仓库</h3>
+                    <p class="text-sm text-gray-500 mb-4">每行把一个 GitHub 仓库的 issue 同步到一个任务项目。标签过滤留空表示全部 issue；填标签名（逗号分隔）只同步带这些标签的 issue。</p>
+                    {% if can_add_repo %}
+                    <form action="/admin/github/repos" method="post" class="grid grid-cols-1 md:grid-cols-5 gap-3 mb-5">
+                        {% if let Some(token) = csrf_token %}
+                        <input type="hidden" name="csrf_token" value="{{ token }}">
+                        {% endif %}
+                        <select name="connector_id" required class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                            {% for connector in connectors %}
+                            <option value="{{ connector.id }}">{{ connector.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <select name="project_id" required class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                            {% for project in projects %}
+                            <option value="{{ project.id }}">{{ project.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <input type="text" name="full_name" required placeholder="owner/repo 或仓库网址" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <input type="text" name="labels" placeholder="标签过滤，例如 bug, P1" class="px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm">加入观察</button>
+                    </form>
+                    {% else %}
+                    <div class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">需要先有一个 GitHub 连接器和至少一个任务项目，才能观察仓库。</div>
+                    {% endif %}
+
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">仓库</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">任务项目</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">标签过滤</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">已同步</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">状态</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">最近结果</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                {% for repo in repos %}
+                                <tr>
+                                    <td class="px-4 py-3 text-sm font-medium text-gray-900">
+                                        <a class="text-blue-700 hover:underline" href="https://github.com/{{ repo.full_name }}" target="_blank" rel="noopener">{{ repo.full_name }}</a>
+                                        <div class="text-xs text-gray-500">连接器：{{ repo.connector_name }}</div>
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">
+                                        <a class="text-blue-700 hover:underline" href="/projects/{{ repo.project_id }}">{{ repo.project_name }}</a>
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{% if repo.labels == "" %}全部{% else %}{{ repo.labels }}{% endif %}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{{ repo.issue_task_count }}</td>
+                                    <td class="px-4 py-3 text-sm">
+                                        {% if repo.enabled %}
+                                        <span class="px-2 py-0.5 rounded-full bg-green-100 text-green-700 text-xs">观察中</span>
+                                        {% else %}
+                                        <span class="px-2 py-0.5 rounded-full bg-gray-200 text-gray-600 text-xs">已暂停</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">
+                                        {% if let Some(stamp) = repo.last_synced_at %}{{ stamp }}{% else %}从未同步{% endif %}
+                                        {% if repo.last_result != "" %}
+                                        <div class="text-xs text-gray-500 break-all">{{ repo.last_result }}</div>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm font-medium whitespace-nowrap">
+                                        <form action="/admin/github/repos/{{ repo.id }}/sync" method="post" class="inline">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-green-600 hover:text-green-900">同步</button>
+                                        </form>
+                                        <form action="/admin/github/repos/{{ repo.id }}/toggle" method="post" class="inline">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-amber-600 hover:text-amber-900">{% if repo.enabled %}暂停{% else %}恢复{% endif %}</button>
+                                        </form>
+                                        <form action="/admin/github/repos/{{ repo.id }}/delete" method="post" class="inline" onsubmit="return confirm('停止观察该仓库？已导入的任务会保留。')">
+                                            {% if let Some(token) = csrf_token %}
+                                            <input type="hidden" name="csrf_token" value="{{ token }}">
+                                            {% endif %}
+                                            <button type="submit" class="text-red-600 hover:text-red-900">删除</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if repos.is_empty() %}
+                    <div class="text-center py-8 text-gray-500 text-sm">还没有观察的仓库</div>
+                    {% endif %}
+                </div>
+
+                <!-- Schedule -->
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <h3 class="text-lg font-semibold text-gray-900 mb-1">定时同步</h3>
+                    <p class="text-sm text-gray-500 mb-4">同步规则：GitHub 决定标题、描述、状态、优先级和指派人；任务的项目、开始日期和截止日期由本地掌握。只有当 issue 在任务上次被编辑之后又有更新，GitHub 才会覆盖本地改动。</p>
+                    <form action="/admin/github/settings" method="post" class="flex flex-col sm:flex-row sm:items-center gap-3 text-sm">
+                        {% if let Some(token) = csrf_token %}
+                        <input type="hidden" name="csrf_token" value="{{ token }}">
+                        {% endif %}
+                        <label class="text-gray-700">间隔分钟数（0 表示关闭）</label>
+                        <input type="number" name="interval_minutes" min="0" max="1440" value="{{ interval_minutes }}" required class="w-32 px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">保存</button>
+                    </form>
+                </div>
+
+                <!-- Runs -->
+                <div class="bg-white rounded-lg shadow overflow-hidden">
+                    <div class="px-6 py-4 border-b border-gray-200">
+                        <h3 class="text-lg font-semibold text-gray-900">同步记录</h3>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">时间</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">仓库</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">项目</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">触发</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">结果</th>
+                                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">耗时</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                {% for run in runs %}
+                                <tr>
+                                    <td class="px-4 py-3 text-sm text-gray-500 whitespace-nowrap">{{ run.started_at }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-900 break-all">{{ run.full_name }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{{ run.project_name }}</td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{% if run.trigger_kind == "auto" %}定时{% else %}手动{% endif %}</td>
+                                    <td class="px-4 py-3 text-sm">
+                                        {% if run.status == "ok" %}
+                                        <span class="text-gray-600">{{ run.message }}</span>
+                                        {% else %}
+                                        <span class="text-red-600">{{ run.message }}</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-3 text-sm text-gray-500">{{ run.duration_seconds }}s</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if runs.is_empty() %}
+                    <div class="text-center py-8 text-gray-500 text-sm">还没有同步记录</div>
+                    {% endif %}
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script>
+    function toggleSidebar() {
+        const sidebar = document.getElementById('sidebar');
+        const overlay = document.getElementById('sidebar-overlay');
+        sidebar.classList.toggle('-translate-x-full');
+        overlay.classList.toggle('hidden');
+    }
+    function toggleSection(name) {
+        const content = document.getElementById(name + '-section');
+        const chevron = document.getElementById(name + '-chevron');
+        if (content) { content.classList.toggle('hidden'); }
+        if (chevron) { chevron.classList.toggle('rotate-180'); }
+    }
+    </script>
+</body>
+</html>

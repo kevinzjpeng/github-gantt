@@ -3791,6 +3791,517 @@ async fn project_member_remove(
     }
 }
 
+// --- GitHub connector administration ---
+
+#[derive(Debug, Deserialize)]
+struct CsrfForm {
+    csrf_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubPageQuery {
+    notice: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubConnectorForm {
+    name: Option<String>,
+    base_url: Option<String>,
+    token: Option<String>,
+    csrf_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTokenForm {
+    token: Option<String>,
+    csrf_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoForm {
+    connector_id: Option<String>,
+    project_id: Option<String>,
+    full_name: Option<String>,
+    labels: Option<String>,
+    csrf_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubIntervalForm {
+    interval_minutes: Option<String>,
+    csrf_token: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/github.html")]
+struct AdminGitHubTemplate {
+    current_user: Option<User>,
+    csrf_token: Option<String>,
+    notice: Option<String>,
+    interval_minutes: i64,
+    can_add_repo: bool,
+    connectors: Vec<github::Connector>,
+    repos: Vec<github::WatchedRepo>,
+    projects: Vec<tasks::ProjectOption>,
+    runs: Vec<github::SyncRun>,
+}
+
+fn admin_only(jar: &CookieJar, state: &AppState) -> Result<User, Response> {
+    match get_current_user(jar, state) {
+        None => Err(Redirect::to("/login").into_response()),
+        Some(user) if user_is_admin(&user) => Ok(user),
+        Some(_) => Err(Redirect::to("/").into_response()),
+    }
+}
+
+/// GitHub answers carry the detail an administrator needs (bad scope, missing
+/// repository), so the outcome travels back as a URL-encoded banner message.
+fn redirect_with_notice(notice: &str) -> Response {
+    Redirect::to(&format!(
+        "/admin/github?notice={}",
+        urlencoding::encode(notice)
+    ))
+    .into_response()
+}
+
+fn github_sync_interval(db: &Connection) -> i64 {
+    get_setting(db, "github_sync_interval_minutes")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, 1440)
+}
+
+async fn admin_github_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Query(query): Query<GitHubPageQuery>,
+) -> Response {
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let notice = query
+        .notice
+        .as_deref()
+        .and_then(|value| urlencoding::decode(value).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let connectors = github::list_connectors(&db).unwrap_or_default();
+    let repos = github::list_repos(&db, None).unwrap_or_default();
+    let projects = tasks::list_project_options(&db, user.id, true).unwrap_or_default();
+    let runs = github::list_runs(&db, 20).unwrap_or_default();
+    let can_add_repo = !connectors.is_empty() && !projects.is_empty();
+
+    Html(AdminGitHubTemplate {
+        current_user: Some(user.clone()),
+        csrf_token: get_or_create_csrf_token(&db, &jar),
+        notice,
+        interval_minutes: github_sync_interval(&db),
+        can_add_repo,
+        connectors,
+        repos,
+        projects,
+        runs,
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn probe_connector(state: &AppState, connector_id: i64) -> Result<String, String> {
+    let credential = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        github::connector_credential(&db, connector_id).ok().flatten()
+    };
+    let Some(credential) = credential else {
+        return Err("连接器不存在".to_string());
+    };
+
+    let client = reqwest::Client::new();
+    let result = github::verify_credential(&client, &credential).await;
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match &result {
+        Ok(login) => {
+            let _ = github::record_connector_check(&db, connector_id, Some(login), None);
+        }
+        Err(error) => {
+            let _ = github::record_connector_check(&db, connector_id, None, Some(error));
+        }
+    }
+    result
+}
+
+async fn admin_github_connector_add(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<GitHubConnectorForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let created = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        github::add_connector(
+            &db,
+            form.name.as_deref().unwrap_or(""),
+            form.base_url.as_deref().unwrap_or(""),
+            form.token.as_deref().unwrap_or(""),
+        )
+    };
+    let connector_id = match created {
+        Ok(connector_id) => connector_id,
+        Err(error) => return redirect_with_notice(&error),
+    };
+
+    let message = match probe_connector(&state, connector_id).await {
+        Ok(login) => format!("连接器已保存，GitHub 账号：{}", login),
+        Err(error) => format!("连接器已保存，但连接失败：{}", error),
+    };
+    redirect_with_notice(&message)
+}
+
+async fn admin_github_connector_test(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(connector_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+    match probe_connector(&state, connector_id).await {
+        Ok(login) => redirect_with_notice(&format!("连接成功，GitHub 账号：{}", login)),
+        Err(error) => redirect_with_notice(&format!("连接失败：{}", error)),
+    }
+}
+
+async fn admin_github_connector_token(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(connector_id): Path<i64>,
+    Form(form): Form<GitHubTokenForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let replaced = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        github::update_connector_token(&db, connector_id, form.token.as_deref().unwrap_or(""))
+    };
+    match replaced {
+        Ok(false) => redirect_with_notice("没有填写新令牌，原令牌保持不变"),
+        Ok(true) => match probe_connector(&state, connector_id).await {
+            Ok(login) => redirect_with_notice(&format!("令牌已更新，GitHub 账号：{}", login)),
+            Err(error) => redirect_with_notice(&format!("令牌已保存，但连接失败：{}", error)),
+        },
+        Err(error) => redirect_with_notice(&error),
+    }
+}
+
+async fn admin_github_connector_toggle(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(connector_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let next_enabled = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = github::list_connectors(&db)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|connector| connector.id == connector_id)
+            .map(|connector| !connector.enabled);
+        if let Some(enabled) = enabled {
+            let _ = github::set_connector_enabled(&db, connector_id, enabled);
+        }
+        enabled
+    };
+    match next_enabled {
+        Some(true) => redirect_with_notice("连接器已启用，定时同步会重新覆盖它下面的仓库"),
+        Some(false) => redirect_with_notice("连接器已停用，已导入的任务保留不变"),
+        None => redirect_with_notice("连接器不存在"),
+    }
+}
+
+async fn admin_github_connector_delete(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(connector_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match github::delete_connector(&db, connector_id) {
+        Ok(_) => redirect_with_notice("连接器及其观察列表已删除，已导入的任务保留在项目里"),
+        Err(error) => redirect_with_notice(&error),
+    }
+}
+
+async fn admin_github_repo_add(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<GitHubRepoForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+    let connector_id = match optional_id_to_i64(form.connector_id) {
+        Ok(Some(connector_id)) => connector_id,
+        _ => return redirect_with_notice("请选择 GitHub 连接器"),
+    };
+    let project_id = match optional_id_to_i64(form.project_id) {
+        Ok(Some(project_id)) => project_id,
+        _ => return redirect_with_notice("请选择目标任务项目"),
+    };
+    let canonical = match github::parse_repo_full_name(form.full_name.as_deref().unwrap_or("")) {
+        Ok(canonical) => canonical,
+        Err(error) => return redirect_with_notice(&error),
+    };
+
+    let added = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let project_name = tasks::list_project_options(&db, project_id, true)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.name);
+        github::add_repo(
+            &db,
+            connector_id,
+            project_id,
+            &canonical,
+            form.labels.as_deref().unwrap_or(""),
+        )
+        .map(|_| project_name)
+    };
+    match added {
+        Ok(project_name) => redirect_with_notice(&format!(
+            "已加入观察：{}，下次同步会写入「{}」",
+            canonical,
+            project_name.unwrap_or_else(|| "目标任务项目".to_string())
+        )),
+        Err(error) => redirect_with_notice(&error),
+    }
+}
+
+async fn admin_github_repo_toggle(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(repo_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let next_enabled = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = github::list_repos(&db, None)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|repo| repo.id == repo_id)
+            .map(|repo| !repo.enabled);
+        if let Some(enabled) = enabled {
+            let _ = github::set_repo_enabled(&db, repo_id, enabled);
+        }
+        enabled
+    };
+    match next_enabled {
+        Some(true) => redirect_with_notice("已恢复观察该仓库"),
+        Some(false) => redirect_with_notice("已暂停观察该仓库，已导入的任务保留不变"),
+        None => redirect_with_notice("观察仓库不存在"),
+    }
+}
+
+async fn admin_github_repo_delete(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(repo_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match github::delete_repo(&db, repo_id) {
+        Ok(_) => redirect_with_notice("已停止观察，已导入的任务保留在项目里"),
+        Err(error) => redirect_with_notice(&error),
+    }
+}
+
+async fn admin_github_repo_sync(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(repo_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let summary = sync_repo(&state, repo_id, "manual").await;
+    redirect_with_notice(&summary.message())
+}
+
+async fn admin_github_sync_all(jar: CookieJar, State(state): State<AppState>, Form(form): Form<CsrfForm>) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let plans = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        github::list_sync_plans(&db).unwrap_or_default()
+    };
+    if plans.is_empty() {
+        return redirect_with_notice("没有可同步的仓库，请先添加连接器和观察仓库");
+    }
+
+    let mut total = github::SyncSummary::default();
+    let mut failures = 0;
+    for plan in plans {
+        let summary = run_sync_plan(&state, plan, "manual").await;
+        total.created += summary.created;
+        total.updated += summary.updated;
+        total.unchanged += summary.unchanged;
+        total.local_newer += summary.local_newer;
+        total.ignored += summary.ignored;
+        if !summary.succeeded() {
+            failures += 1;
+        }
+    }
+    total.error = if failures == 0 {
+        None
+    } else {
+        Some(format!("{} 个仓库同步失败", failures))
+    };
+    redirect_with_notice(&total.message())
+}
+
+async fn admin_github_settings(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<GitHubIntervalForm>,
+) -> Response {
+    if let Err(response) = github_guard(&jar, &state, form.csrf_token.as_deref()) {
+        return response;
+    }
+
+    let minutes = match form
+        .interval_minutes
+        .as_deref()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+    {
+        Some(minutes) => minutes.clamp(0, 1440),
+        None => return redirect_with_notice("请填写同步间隔分钟数，0 到 1440"),
+    };
+    {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = set_setting(&db, "github_sync_interval_minutes", &minutes.to_string());
+    }
+    let message = if minutes == 0 {
+        "定时同步已关闭，仍可手动点「同步」".to_string()
+    } else {
+        format!("定时同步已设为每 {} 分钟一轮", minutes)
+    };
+    redirect_with_notice(&message)
+}
+
+/// Every GitHub mutation is administrator-only and CSRF protected, and both
+/// failures land back on the connector page with a readable message.
+fn github_guard(jar: &CookieJar, state: &AppState, submitted: Option<&str>) -> Result<(), Response> {
+    if let Err(response) = admin_only(jar, state) {
+        return Err(response);
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, jar, submitted.unwrap_or("")) {
+        return Err(redirect_with_notice("CSRF 校验失败，请重新打开后台页面"));
+    }
+    Ok(())
+}
+
+/// Fetches one watched repository and writes the tasks. The database lock is
+/// released before every await so a slow GitHub answer never blocks the site.
+async fn run_sync_plan(state: &AppState, plan: github::SyncPlan, trigger: &str) -> github::SyncSummary {
+    let started_at = github::sql_now();
+    let client = reqwest::Client::new();
+    let summary = match github::fetch_issues(&client, &plan).await {
+        Ok((issues, truncated)) => {
+            let mut summary = github::SyncSummary {
+                truncated,
+                ..github::SyncSummary::default()
+            };
+            {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                for issue in &issues {
+                    match github::upsert_issue(&db, &plan, issue) {
+                        Ok(outcome) => summary.count(outcome),
+                        Err(error) => summary.reject(error),
+                    }
+                }
+            }
+            summary
+        }
+        Err(error) => {
+            eprintln!("GitHub sync of {} failed: {}", plan.full_name, error);
+            github::SyncSummary::failed(error)
+        }
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = github::record_run(&db, plan.repo_id, trigger, &started_at, &summary);
+    summary
+}
+
+async fn sync_repo(state: &AppState, repo_id: i64, trigger: &str) -> github::SyncSummary {
+    let plan = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        github::sync_plan(&db, repo_id).ok().flatten()
+    };
+    match plan {
+        Some(plan) => run_sync_plan(state, plan, trigger).await,
+        None => github::SyncSummary::failed("观察仓库不存在或已被停用".to_string()),
+    }
+}
+
+async fn github_auto_sync_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        ticker.tick().await;
+        let plans = {
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let last_run = get_setting(&db, "github_last_auto_sync");
+            if !github::auto_sync_due(github_sync_interval(&db), last_run.as_deref()) {
+                Vec::new()
+            } else {
+                let _ = set_setting(&db, "github_last_auto_sync", &github::sql_now());
+                github::list_sync_plans(&db).unwrap_or_default()
+            }
+        };
+
+        for plan in plans {
+            let full_name = plan.full_name.clone();
+            let summary = run_sync_plan(&state, plan, "auto").await;
+            eprintln!("Automatic GitHub sync of {}: {}", full_name, summary.message());
+        }
+    }
+}
+
 // Backup management
 #[derive(Debug, Clone)]
 struct BackupFile {
@@ -4040,6 +4551,18 @@ async fn main() {
         .route("/admin/backups/run", post(admin_run_backup))
         .route("/admin/backups/:filename/delete", post(admin_delete_backup))
         .route("/admin/backups/:filename/download", get(admin_download_backup))
+        .route("/admin/github", get(admin_github_page))
+        .route("/admin/github/connectors", post(admin_github_connector_add))
+        .route("/admin/github/connectors/:id/test", post(admin_github_connector_test))
+        .route("/admin/github/connectors/:id/token", post(admin_github_connector_token))
+        .route("/admin/github/connectors/:id/toggle", post(admin_github_connector_toggle))
+        .route("/admin/github/connectors/:id/delete", post(admin_github_connector_delete))
+        .route("/admin/github/repos", post(admin_github_repo_add))
+        .route("/admin/github/repos/:id/sync", post(admin_github_repo_sync))
+        .route("/admin/github/repos/:id/toggle", post(admin_github_repo_toggle))
+        .route("/admin/github/repos/:id/delete", post(admin_github_repo_delete))
+        .route("/admin/github/sync", post(admin_github_sync_all))
+        .route("/admin/github/settings", post(admin_github_settings))
         .route("/api/beautify", post(|jar: CookieJar, State(state): State<AppState>, Json(form): Json<BeautifyForm>| async move {
             let current_user = get_current_user(&jar, &state);
             if current_user.is_none() {
@@ -4109,7 +4632,11 @@ async fn main() {
         .route("/auth/feishu", get(feishu_login))
         .route("/auth/feishu/callback", get(feishu_callback))
         .nest_service("/media", ServeDir::new("static/media"))
-        .with_state(state);
+        .with_state(state.clone());
+
+    // Synchronization runs off the request path so a slow GitHub answer cannot
+    // stall a page render.
+    tokio::spawn(github_auto_sync_loop(state));
 
     let port = std::env::var("KB_PORT").unwrap_or_else(|_| "8080".to_string());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await.unwrap();
