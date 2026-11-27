@@ -3,60 +3,325 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
     <title>{% if article.is_some() %}编辑{% else %}新建{% endif %} - {{ site_title }}</title>
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+    <script src="https://cdn.tailwindcss.com?v=2"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/easymde/dist/easymde.min.css">
     <script src="https://cdn.jsdelivr.net/npm/easymde/dist/easymde.min.js"></script>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
         .EasyMDEContainer { display: flex; flex-direction: column; }
-        .CodeMirror { flex: 1; min-height: 400px; }
+        .CodeMirror { flex: 1; min-height: 500px; }
+
+        /* Side-by-side preview styles */
+        .EasyMDEContainer .editor-preview-side {
+            background: #fff;
+            padding: 20px 24px;
+            font-size: 15px;
+            line-height: 1.7;
+            color: #1e293b;
+            overflow-y: auto;
+            border-left: 1px solid #e2e8f0;
+        }
+        .EasyMDEContainer .editor-preview-side h1 { font-size: 1.75em; font-weight: 700; margin: 1em 0 0.5em; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.3em; }
+        .EasyMDEContainer .editor-preview-side h2 { font-size: 1.4em; font-weight: 600; margin: 1em 0 0.5em; color: #1e293b; }
+        .EasyMDEContainer .editor-preview-side h3 { font-size: 1.15em; font-weight: 600; margin: 0.8em 0 0.4em; color: #334155; }
+        .EasyMDEContainer .editor-preview-side p { margin: 0.6em 0; }
+        .EasyMDEContainer .editor-preview-side img { max-width: 100%; height: auto; border-radius: 8px; margin: 0.5em 0; }
+        .EasyMDEContainer .editor-preview-side a { color: #4f46e5; text-decoration: underline; }
+        .EasyMDEContainer .editor-preview-side code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; color: #e11d48; }
+        .EasyMDEContainer .editor-preview-side pre { background: #f8fafc; padding: 16px; border-radius: 8px; overflow-x: auto; border: 1px solid #e2e8f0; }
+        .EasyMDEContainer .editor-preview-side pre code { background: none; padding: 0; color: inherit; }
+        .EasyMDEContainer .editor-preview-side blockquote { border-left: 3px solid #6366f1; padding-left: 16px; margin: 0.8em 0; color: #475569; background: #f8fafc; padding: 12px 16px; border-radius: 0 8px 8px 0; }
+        .EasyMDEContainer .editor-preview-side table { border-collapse: collapse; width: 100%; margin: 0.8em 0; }
+        .EasyMDEContainer .editor-preview-side th, .EasyMDEContainer .editor-preview-side td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
+        .EasyMDEContainer .editor-preview-side th { background: #f8fafc; font-weight: 600; }
+        .EasyMDEContainer .editor-preview-side ul, .EasyMDEContainer .editor-preview-side ol { padding-left: 1.5em; margin: 0.5em 0; }
+        .EasyMDEContainer .editor-preview-side li { margin: 0.2em 0; }
+        .EasyMDEContainer .editor-preview-side hr { border: none; border-top: 1px solid #e2e8f0; margin: 1.5em 0; }
+
+        /* When side-by-side is active, hide media sidebar and expand editor */
+        .EasyMDEContainer.code-full-sided .CodeMirror { min-height: 500px; }
+        .EasyMDEContainer.code-full-sided ~ .media-sidebar-col { display: none; }
+        body.sidebar-hidden .editor-sidebar-aside { display: none !important; }
+        body.sidebar-hidden .editor-main-col { max-width: 100% !important; }
+
+        .media-item:hover { background: #f8fafc; }
+        .media-item.selected { background: #eef2ff; border-color: #c7d2fe; }
+        .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 8px; }
+        @media (max-width: 768px) {
+            .media-grid { grid-template-columns: repeat(auto-fill, minmax(70px, 1fr)); }
+        }
+        .media-thumb { width: 100%; height: 70px; object-fit: cover; border-radius: 6px; }
+        @media (max-width: 768px) {
+            .media-thumb { height: 55px; }
+        }
+        .media-icon { font-size: 24px; }
+        .easymde-wrapper { flex: 1; }
+        .sidebar-sticky { position: sticky; top: 1.5rem; max-height: calc(100vh - 3rem); overflow-y: auto; }
+        .tab-btn { @apply px-3 py-2 text-sm font-medium rounded-xl transition-colors; }
+        .tab-btn.active { @apply bg-gradient-to-r from-indigo-50 to-teal-50 text-indigo-700 border border-indigo-100; }
+        .tab-btn:not(.active) { @apply text-slate-600 hover:bg-slate-50; }
     </style>
 </head>
-<body class="bg-gray-50">
-    <div class="container mx-auto px-4 py-8 max-w-4xl">
-        <header class="mb-6 flex justify-between items-center">
-            <a href="/" class="text-blue-500 hover:text-blue-600">&larr; 返回列表</a>
+<body class="bg-slate-50">
+    <div class="container mx-auto px-4 py-6 md:py-8 max-w-7xl">
+        <!-- Header -->
+        <header class="mb-6 md:mb-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div class="flex items-center gap-3">
+                <a href="/" class="p-2 text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors" title="返回列表">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
+                    </svg>
+                </a>
+                <h1 class="text-2xl md:text-3xl font-bold bg-gradient-to-r from-indigo-600 via-indigo-700 to-teal-600 bg-clip-text text-transparent">
+                    {% if article.is_some() %}编辑文章{% else %}新建文章{% endif %}
+                </h1>
+            </div>
             {% if let Some(user) = current_user %}
-                <span class="text-gray-600">{{ user.display_name }}</span>
+                <div class="flex items-center gap-2 px-3 py-2 bg-white border border-slate-200 rounded-xl">
+                    <div class="w-7 h-7 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold">
+                        {{ user.display_name.chars().next().unwrap_or('?') }}
+                    </div>
+                    <span class="text-slate-700 text-sm font-medium hidden sm:block">{{ user.display_name }}</span>
+                </div>
             {% endif %}
         </header>
 
-        <div class="bg-white rounded-lg shadow p-8">
-            <h1 class="text-2xl font-bold text-gray-900 mb-6">{% if article.is_some() %}编辑文章{% else %}新建文章{% endif %}</h1>
-            <form action="{% if article.is_some() %}/update/{{ article.as_ref().unwrap().id }}{% else %}/article{% endif %}" method="post">
-                <div class="mb-4">
-                    <label for="title" class="block text-sm font-medium text-gray-700 mb-2">标题</label>
-                    <input type="text" id="title" name="title" required value="{% if article.is_some() %}{{ article.as_ref().unwrap().title }}{% endif %}" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                </div>
-                <div class="mb-4">
-                    <label for="author" class="block text-sm font-medium text-gray-700 mb-2">作者</label>
-                    <input type="text" id="author" name="author" required value="{% if article.is_some() %}{{ article.as_ref().unwrap().author }}{% else %}{% if let Some(user) = current_user %}{{ user.display_name }}{% endif %}{% endif %}" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                </div>
-                <div class="mb-4">
-                    <label for="categories" class="block text-sm font-medium text-gray-700 mb-2">分类</label>
-                    <input type="text" id="categories" name="categories" value="{% if article.is_some() %}{{ article.as_ref().unwrap().categories.join(", ") }}{% endif %}" placeholder="输入分类，用逗号分隔（如：技术, 教程）" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <div class="mt-2">
-                        <span class="text-xs text-gray-500">已有分类：</span>
-                        <div class="flex flex-wrap gap-1 mt-1">
-                            {% for category in all_categories %}
-                            <span class="category-tag px-2 py-1 bg-gray-100 text-gray-700 text-xs rounded cursor-pointer hover:bg-gray-200" onclick="addCategory('{{ category }}')">{{ category }}</span>
-                            {% endfor %}
+        <form action="{% if article.is_some() %}/update/{{ article.as_ref().unwrap().id }}{% else %}/article{% endif %}" method="post" id="article-form" class="flex flex-col lg:flex-row gap-8">
+            <!-- Main Editor Area -->
+            <main class="flex-1 min-w-0 lg:max-w-3xl editor-main-col transition-all duration-300">
+                <div class="bg-white rounded-2xl shadow-sm border border-slate-100 p-6">
+                    <div class="space-y-5">
+                        <!-- Title -->
+                        <div>
+                            <label for="title" class="block text-sm font-medium text-slate-700 mb-2">标题</label>
+                            <input type="text" id="title" name="title" required
+                                   value="{% if article.is_some() %}{{ article.as_ref().unwrap().title }}{% endif %}"
+                                   placeholder="输入文章标题"
+                                   class="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-base
+                                          focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent
+                                          placeholder-slate-400 transition-all duration-200
+                                          hover:border-slate-300">
+                        </div>
+
+                        <!-- Author -->
+                        <div>
+                            <label for="author" class="block text-sm font-medium text-slate-700 mb-2">作者</label>
+                            <select id="author" name="author" required
+                                   class="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-base
+                                          focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent
+                                          transition-all duration-200 hover:border-slate-300">
+                                {% for user_name in users %}
+                                <option value="{{ user_name }}" {% if article.is_some() && article.as_ref().unwrap().author == user_name.to_string() %}selected{% endif %}{% if article.is_none() && current_user.is_some() && current_user.as_ref().unwrap().display_name == user_name.to_string() %}selected{% endif %}>{{ user_name }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+
+                        <!-- Projects -->
+                        <div>
+                            <label for="projects" class="block text-sm font-medium text-slate-700 mb-2">项目</label>
+                            <input type="text" id="projects" name="projects"
+                                   value="{% if article.is_some() %}{{ article.as_ref().unwrap().projects.join(", ") }}{% endif %}"
+                                   placeholder="输入项目名称，用逗号分隔（如：KVM, 太阳能）"
+                                   class="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-base
+                                          focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent
+                                          placeholder-slate-400 transition-all duration-200
+                                          hover:border-slate-300">
+                            {% if !all_projects.is_empty() %}
+                            <div class="mt-2">
+                                <span class="text-xs text-slate-500">已有项目：</span>
+                                <div class="flex flex-wrap gap-1 mt-1" id="project-tags">
+                                    {% for project in all_projects %}
+                                    <span class="project-tag px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium cursor-pointer hover:bg-indigo-50 hover:text-indigo-700 transition-colors" onclick="addProject('{{ project }}')">{{ project }}</span>
+                                    {% endfor %}
+                                </div>
+                            </div>
+                            {% endif %}
+                        </div>
+
+                        <!-- Categories -->
+                        <div>
+                            <label for="categories" class="block text-sm font-medium text-slate-700 mb-2">分类</label>
+                            <input type="text" id="categories" name="categories"
+                                   value="{% if article.is_some() %}{{ article.as_ref().unwrap().categories.join(", ") }}{% endif %}"
+                                   placeholder="输入分类，用逗号分隔（如：技术, 教程）"
+                                   class="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-base
+                                          focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent
+                                          placeholder-slate-400 transition-all duration-200
+                                          hover:border-slate-300">
+                            <div class="mt-2">
+                                <span class="text-xs text-slate-500">已有分类：</span>
+                                <div class="flex flex-wrap gap-1 mt-1" id="category-tags">
+                                    {% for category in all_categories %}
+                                    <span class="category-tag px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium cursor-pointer hover:bg-indigo-50 hover:text-indigo-700 transition-colors" onclick="addCategory('{{ category }}')">{{ category }}</span>
+                                    {% endfor %}
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Content -->
+                        <div>
+                            <div class="flex items-center justify-between mb-2">
+                                <label for="content" class="block text-sm font-medium text-slate-700">内容 (支持 Markdown)</label>
+                                <div class="flex items-center gap-2 text-xs text-slate-500">
+                                    <span id="word-count">0 字</span>
+                                    <span id="char-count">0 字符</span>
+                                </div>
+                            </div>
+                            <div class="easymde-wrapper rounded-xl border border-slate-200 overflow-hidden">
+                                <textarea id="content" name="content" required rows="25"
+                                          class="w-full px-4 py-4 bg-white border-0 focus:outline-none focus:ring-0 resize-none font-mono text-sm leading-relaxed"
+                                          placeholder="使用 Markdown 语法编写内容...">{% if article.is_some() %}{{ article.as_ref().unwrap().content }}{% endif %}</textarea>
+                            </div>
+                        </div>
+
+                        <!-- Actions -->
+                        <div class="flex flex-wrap gap-3 pt-4 border-t border-slate-100">
+                            <button type="submit" class="px-6 py-3 bg-gradient-to-r from-indigo-600 to-indigo-700 text-white rounded-xl font-medium
+                                                   hover:from-indigo-700 hover:to-indigo-800
+                                                   shadow-sm hover:shadow-md transition-all duration-200
+                                                   flex items-center gap-2">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/>
+                                </svg>
+                                保存文章
+                            </button>
+                            <a href="/" class="px-6 py-3 bg-slate-100 text-slate-700 rounded-xl font-medium
+                                                   hover:bg-slate-200 hover:text-slate-900
+                                                   transition-all duration-200 flex items-center gap-2">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                                </svg>
+                                取消
+                            </a>
                         </div>
                     </div>
                 </div>
-                <div class="mb-6">
-                    <label for="content" class="block text-sm font-medium text-gray-700 mb-2">内容 (支持 Markdown)</label>
-                    <textarea id="content" name="content" required rows="20" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">{% if article.is_some() %}{{ article.as_ref().unwrap().content }}{% endif %}</textarea>
+            </main>
+
+            <!-- Sidebar: Media Manager -->
+            <aside class="w-full lg:w-72 lg:flex-shrink-0 editor-sidebar-aside transition-all duration-300">
+                <div class="sidebar-sticky">
+                    <div class="bg-white rounded-2xl shadow-sm border border-slate-100 p-5">
+                        <!-- Tabs -->
+                        <div class="flex gap-1 mb-4" role="tablist">
+                            <button type="button" class="tab-btn active" data-tab="article-media" role="tab" aria-selected="true">
+                                <svg class="w-4 h-4 inline mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+                                </svg>
+                                文章媒体
+                            </button>
+                            <button type="button" class="tab-btn" data-tab="all-media" role="tab" aria-selected="false">
+                                <svg class="w-4 h-4 inline mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
+                                </svg>
+                                所有媒体
+                            </button>
+                        </div>
+
+                        <!-- Upload Area -->
+                        <div class="mb-4 p-4 border-2 border-dashed border-slate-200 rounded-xl hover:border-indigo-300 hover:bg-indigo-50 transition-colors cursor-pointer" id="drop-zone">
+                            <input type="file" id="media-upload" multiple accept="image/*,application/pdf,.doc,.docx,.txt,.md" class="hidden">
+                            <div class="text-center" id="drop-zone-content">
+                                <svg class="w-10 h-10 mx-auto text-slate-400 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/>
+                                </svg>
+                                <p class="text-sm text-slate-600">点击或拖拽上传媒体文件</p>
+                                <p class="text-xs text-slate-400 mt-1">支持图片、PDF、文档 (最大 20MB)</p>
+                            </div>
+                            <div class="hidden text-center" id="upload-progress">
+                                <div class="w-full bg-slate-200 rounded-full h-2 mb-2">
+                                    <div class="bg-indigo-600 h-2 rounded-full transition-all" id="progress-bar" style="width: 0%"></div>
+                                </div>
+                                <p class="text-sm text-slate-600" id="progress-text">上传中...</p>
+                            </div>
+                        </div>
+
+                        <!-- Media Grid -->
+                        <div class="space-y-4">
+                            <!-- Article Media Tab -->
+                            <div id="tab-article-media" role="tabpanel">
+                                <div class="flex items-center justify-between mb-3">
+                                    <h3 class="text-sm font-semibold text-slate-900">当前文章中的媒体</h3>
+                                    <span class="text-xs text-slate-500" id="article-media-count">0 个</span>
+                                </div>
+                                <div class="media-grid" id="article-media-grid">
+                                    <div class="col-span-full text-center py-8 text-slate-400" id="article-media-empty">
+                                        <svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+                                        </svg>
+                                        <p class="text-sm">暂无媒体文件</p>
+                                        <p class="text-xs mt-1">上传或从右侧插入媒体</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- All Media Tab -->
+                            <div id="tab-all-media" class="hidden" role="tabpanel">
+                                <div class="flex items-center justify-between mb-3">
+                                    <h3 class="text-sm font-semibold text-slate-900">媒体库</h3>
+                                    <button type="button" class="text-xs text-indigo-600 hover:text-indigo-700 font-medium" id="refresh-media">刷新</button>
+                                </div>
+                                <div class="media-grid" id="all-media-grid">
+                                    <div class="col-span-full text-center py-8 text-slate-400">
+                                        <svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
+                                        </svg>
+                                        <p class="text-sm">加载中...</p>
+                                    </div>
+                                </div>
+                                <div class="mt-3 text-center" id="load-more-container" style="display: none;">
+                                    <button type="button" class="px-4 py-2 text-sm text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors" id="load-more-btn">加载更多</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- AI Beautify -->
+                    <div class="mt-4 bg-white rounded-2xl shadow-sm border border-slate-100 p-5">
+                        <h3 class="text-sm font-semibold text-slate-900 mb-3 flex items-center gap-2">
+                            <svg class="w-4 h-4 text-purple-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z"/>
+                            </svg>
+                            AI 美化
+                        </h3>
+                        <textarea id="ai-prompt" rows="3" placeholder="描述你希望 AI 如何美化文章..."
+                            class="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500 focus:border-transparent placeholder-slate-400 resize-none">请美化以下 Markdown 文章内容，改善排版、语法和表达，保持原意不变。只返回美化后的 Markdown 内容，不要添加任何解释。</textarea>
+                        <button type="button" id="ai-beautify-btn" class="mt-3 w-full px-4 py-2.5 bg-gradient-to-r from-purple-600 to-pink-600 text-white rounded-xl text-sm font-medium
+                                                       hover:from-purple-700 hover:to-pink-700
+                                                       shadow-sm hover:shadow-md transition-all duration-200
+                                                       flex items-center justify-center gap-2">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z"/>
+                            </svg>
+                            <span id="ai-btn-text">开始美化</span>
+                        </button>
+                        <div class="mt-2 flex gap-1.5 flex-wrap">
+                            <button type="button" class="prompt-preset px-2 py-1 text-xs bg-purple-50 text-purple-700 rounded-lg hover:bg-purple-100 transition-colors" data-prompt="请优化这篇文章的排版和格式，添加合适的标题层级、列表和引用，使结构更清晰。只返回 Markdown 内容。">排版优化</button>
+                            <button type="button" class="prompt-preset px-2 py-1 text-xs bg-pink-50 text-pink-700 rounded-lg hover:bg-pink-100 transition-colors" data-prompt="请润色这篇文章的语言表达，修正语法错误，使文字更加流畅自然。只返回 Markdown 内容。">语言润色</button>
+                            <button type="button" class="prompt-preset px-2 py-1 text-xs bg-indigo-50 text-indigo-700 rounded-lg hover:bg-indigo-100 transition-colors" data-prompt="请为这篇文章添加合适的 emoji 图标，让内容更加生动有趣。只返回 Markdown 内容。">添加 Emoji</button>
+                        </div>
+                    </div>
+
+                    <!-- Quick Insert Hint -->
+                    <div class="mt-4 p-4 bg-slate-50 rounded-xl border border-slate-100">
+                        <p class="text-xs text-slate-600 text-center">
+                            <svg class="w-4 h-4 inline mr-1 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/>
+                            </svg>
+                            点击任意媒体项即可插入到光标位置
+                        </p>
+                    </div>
                 </div>
-                <div class="flex gap-4">
-                    <button type="submit" class="px-6 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600">保存</button>
-                    <a href="/" class="px-6 py-2 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300">取消</a>
-                </div>
-            </form>
-        </div>
+            </aside>
+        </form>
     </div>
+
     <script>
+        // --- Category Tags ---
         function addCategory(category) {
             const input = document.getElementById('categories');
             const current = input.value.trim();
@@ -71,12 +336,461 @@
             }
         }
 
+        // --- Project Tags ---
+        function addProject(project) {
+            const input = document.getElementById('projects');
+            const current = input.value.trim();
+            if (current === '') {
+                input.value = project;
+            } else {
+                const projects = current.split(',').map(s => s.trim()).filter(s => s !== '');
+                if (!projects.includes(project)) {
+                    projects.push(project);
+                    input.value = projects.join(', ');
+                }
+            }
+        }
+
+        // --- EasyMDE Editor ---
         const easyMDE = new EasyMDE({
             element: document.getElementById('content'),
             spellChecker: false,
             placeholder: '使用 Markdown 语法编写内容...',
-            toolbar: ['bold', 'italic', 'heading', '|', 'quote', 'unordered-list', 'ordered-list', '|', 'link', 'image', '|', 'preview', 'side-by-side', 'fullscreen', '|', 'guide'],
-            status: false,
+            toolbar: [
+                { name: 'bold', action: EasyMDE.toggleBold, className: 'fa fa-bold', title: '粗体' },
+                { name: 'italic', action: EasyMDE.toggleItalic, className: 'fa fa-italic', title: '斜体' },
+                { name: 'heading', action: EasyMDE.toggleHeadingSmaller, className: 'fa fa-header', title: '标题' },
+                '|',
+                { name: 'quote', action: EasyMDE.toggleBlockquote, className: 'fa fa-quote-left', title: '引用' },
+                { name: 'unordered-list', action: EasyMDE.toggleUnorderedList, className: 'fa fa-list-ul', title: '无序列表' },
+                { name: 'ordered-list', action: EasyMDE.toggleOrderedList, className: 'fa fa-list-ol', title: '有序列表' },
+                '|',
+                { name: 'link', action: EasyMDE.drawLink, className: 'fa fa-link', title: '链接' },
+                { name: 'image', action: EasyMDE.drawImage, className: 'fa fa-picture-o', title: '图片' },
+                { name: 'table', action: EasyMDE.drawTable, className: 'fa fa-table', title: '表格' },
+                '|',
+                { name: 'code', action: EasyMDE.toggleCodeBlock, className: 'fa fa-code', title: '代码块' },
+                { name: 'horizontal-rule', action: EasyMDE.drawHorizontalRule, className: 'fa fa-minus', title: '分隔线' },
+                '|',
+                { name: 'preview', action: EasyMDE.togglePreview, className: 'fa fa-eye no-disable', title: '预览' },
+                {
+                    name: 'side-by-side',
+                    action: function(editor) {
+                        EasyMDE.toggleSideBySide(editor);
+                        const container = document.querySelector('.EasyMDEContainer');
+                        const body = document.body;
+                        if (container && container.classList.contains('code-full-sided')) {
+                            body.classList.add('sidebar-hidden');
+                        } else {
+                            body.classList.remove('sidebar-hidden');
+                        }
+                    },
+                    className: 'fa fa-columns no-disable no-mobile',
+                    title: '并排预览',
+                },
+                { name: 'fullscreen', action: EasyMDE.toggleFullScreen, className: 'fa fa-arrows-alt no-disable no-mobile', title: '全屏' },
+                '|',
+                { name: 'guide', action: 'https://www.markdownguide.org/basic-syntax/', className: 'fa fa-question-circle', title: 'Markdown 指南' },
+            ],
+            status: ['lines', 'words', 'cursor'],
+            forceSync: true,
+        });
+
+        // Update word/char count
+        function updateCounts() {
+            const content = easyMDE.value();
+            const words = content.trim() ? content.trim().split(/\s+/).length : 0;
+            const chars = content.length;
+            document.getElementById('word-count').textContent = words + ' 词';
+            document.getElementById('char-count').textContent = chars + ' 字符';
+        }
+        easyMDE.codemirror.on('change', updateCounts);
+        updateCounts();
+
+        // --- Media Manager ---
+        let allMediaPage = 1;
+        let allMediaLoading = false;
+
+        // Helper: escape HTML attribute value
+        function escapeAttr(str) {
+            if (!str) return '';
+            return str.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+
+        // Helper: file icon placeholder HTML
+        function fileIcon() {
+            return '<div class="media-thumb w-full mb-1 bg-slate-100 flex items-center justify-center">' +
+                '<svg class="w-6 h-6 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
+                '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/>' +
+                '</svg></div>';
+        }
+
+        // Tab switching
+        document.querySelectorAll('.tab-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.tab-btn').forEach(b => {
+                    b.classList.remove('active');
+                    b.setAttribute('aria-selected', 'false');
+                });
+                document.querySelectorAll('[role="tabpanel"]').forEach(p => p.classList.add('hidden'));
+
+                btn.classList.add('active');
+                btn.setAttribute('aria-selected', 'true');
+                document.getElementById('tab-' + btn.dataset.tab).classList.remove('hidden');
+
+                if (btn.dataset.tab === 'all-media') {
+                    loadAllMedia(true);
+                }
+            });
+        });
+
+        // Extract media from current article content
+        function extractArticleMedia() {
+            const content = easyMDE.value();
+            const urls = [];
+
+            // Markdown images: ![alt](url)
+            const mdRegex = /!\[([^\]]*)\]\(([^)]+)\)/g;
+            let match;
+            while ((match = mdRegex.exec(content)) !== null) {
+                urls.push({ alt: match[1], url: match[2], type: 'image' });
+            }
+
+            // HTML images: <img src="url">
+            const htmlRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
+            while ((match = htmlRegex.exec(content)) !== null) {
+                urls.push({ alt: '', url: match[1], type: 'image' });
+            }
+
+            // Links to media files: [text](/media/...) but NOT ![alt](url)
+            const linkRegex = /(?<!\!)\[([^\]]+)\]\((\/media\/[^)]+)\)/g;
+            while ((match = linkRegex.exec(content)) !== null) {
+                urls.push({ alt: match[1], url: match[2], type: 'file' });
+            }
+
+            return urls;
+        }
+
+        // Render article media grid
+        function renderArticleMedia() {
+            const media = extractArticleMedia();
+            const grid = document.getElementById('article-media-grid');
+            const count = document.getElementById('article-media-count');
+
+            if (!grid) return;
+
+            if (count) count.textContent = media.length + ' 个';
+
+            if (media.length === 0) {
+                grid.innerHTML = '<div class="col-span-full text-center py-8 text-slate-400" id="article-media-empty">' +
+                    '<svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
+                    '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>' +
+                    '</svg>' +
+                    '<p class="text-sm">暂无媒体文件</p>' +
+                    '<p class="text-xs mt-1">上传或从右侧插入媒体</p>' +
+                    '</div>';
+                return;
+            }
+
+            grid.innerHTML = media.map((m, i) => {
+                const thumb = m.type === 'image'
+                    ? '<img src="' + m.url + '" alt="' + escapeAttr(m.alt) + '" class="media-thumb w-full mb-1">'
+                    : fileIcon();
+                return '<div class="media-item group relative bg-white border border-slate-200 rounded-xl p-2 cursor-pointer hover:border-indigo-300 hover:shadow-md transition-all" data-url="' + escapeAttr(m.url) + '" data-alt="' + escapeAttr(m.alt) + '" title="点击插入: ' + escapeAttr(m.alt || m.url) + '">' +
+                    thumb +
+                    '<div class="text-xs text-slate-600 truncate" title="' + escapeAttr(m.alt || m.url) + '">' + (m.alt || m.url.split('/').pop()) + '</div>' +
+                    '<div class="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity"><svg class="w-4 h-4 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/></svg></div>' +
+                    '</div>';
+            }).join('');
+
+            // Handle broken images
+            grid.querySelectorAll('img.media-thumb').forEach(img => {
+                img.addEventListener('error', function() {
+                    this.outerHTML = fileIcon();
+                });
+            });
+
+            // Click to insert
+            grid.querySelectorAll('.media-item').forEach(item => {
+                item.addEventListener('click', () => insertMedia(item.dataset.url, item.dataset.alt));
+            });
+        }
+
+        // Load all media from API
+        async function loadAllMedia(reset = false) {
+            if (allMediaLoading) return;
+            allMediaLoading = true;
+
+            if (reset) {
+                allMediaPage = 1;
+                document.getElementById('all-media-grid').innerHTML =
+                    '<div class="col-span-full text-center py-8 text-slate-400">' +
+                    '<svg class="animate-spin w-8 h-8 mx-auto mb-2 text-indigo-600" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>' +
+                    '<p class="text-sm">加载中...</p></div>';
+                document.getElementById('load-more-container').style.display = 'none';
+            }
+
+            try {
+                const resp = await fetch('/media/api/list');
+                if (!resp.ok) throw new Error('Failed to load');
+                const media = await resp.json();
+
+                if (reset || allMediaPage === 1) {
+                    document.getElementById('all-media-grid').innerHTML = '';
+                }
+
+                if (media.length === 0 && allMediaPage === 1) {
+                    document.getElementById('all-media-grid').innerHTML =
+                        '<div class="col-span-full text-center py-8 text-slate-400">' +
+                        '<svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>' +
+                        '<p class="text-sm">媒体库为空</p><p class="text-xs mt-1">上传第一个文件开始使用</p></div>';
+                } else {
+                    media.forEach(m => {
+                        const item = document.createElement('div');
+                        item.className = 'media-item group relative bg-white border border-slate-200 rounded-xl p-2 cursor-pointer hover:border-indigo-300 hover:shadow-md transition-all';
+                        item.dataset.url = m.url;
+                        item.dataset.alt = m.name;
+                        item.title = '点击插入: ' + m.name;
+
+                        const isImage = m.media_type === 'image';
+                        const thumb = isImage
+                            ? '<img src="' + m.url + '" alt="' + escapeAttr(m.name) + '" class="media-thumb w-full mb-1">'
+                            : fileIcon();
+                        item.innerHTML = thumb +
+                            '<div class="text-xs text-slate-600 truncate" title="' + escapeAttr(m.name) + '">' + m.name + '</div>' +
+                            '<div class="text-[10px] text-slate-400">' + m.size_formatted + '</div>' +
+                            '<div class="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity"><svg class="w-4 h-4 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/></svg></div>';
+
+                        // Handle broken images
+                        if (isImage) {
+                            const img = item.querySelector('img');
+                            if (img) img.addEventListener('error', function() { this.outerHTML = fileIcon(); });
+                        }
+                        item.addEventListener('click', () => insertMedia(m.url, m.name));
+                        document.getElementById('all-media-grid').appendChild(item);
+                    });
+
+                    document.getElementById('load-more-container').style.display = 'none';
+                }
+            } catch (e) {
+                console.error('Failed to load media:', e);
+                document.getElementById('all-media-grid').innerHTML =
+                    '<div class="col-span-full text-center py-8 text-red-500"><p class="text-sm">加载失败</p></div>';
+            } finally {
+                allMediaLoading = false;
+            }
+        }
+
+        // Insert media into editor at cursor position
+        function insertMedia(url, alt) {
+            const cm = easyMDE.codemirror;
+            const cursor = cm.getCursor();
+
+            const isImage = /\.(webp|jpg|jpeg|png|gif|svg|bmp)(\?.*)?$/i.test(url);
+            const markdown = isImage ? '![' + alt + '](' + url + ')' : '[' + alt + '](' + url + ')';
+
+            cm.replaceRange(markdown, cursor);
+            easyMDE.codemirror.focus();
+            updateCounts();
+            renderArticleMedia();
+            document.querySelector('[data-tab="article-media"]').click();
+        }
+
+        // --- File Upload ---
+        const dropZone = document.getElementById('drop-zone');
+        const fileInput = document.getElementById('media-upload');
+        const dropContent = document.getElementById('drop-zone-content');
+        const uploadProgress = document.getElementById('upload-progress');
+        const progressBar = document.getElementById('progress-bar');
+        const progressText = document.getElementById('progress-text');
+
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+            dropZone.addEventListener(eventName, preventDefaults, false);
+            document.body.addEventListener(eventName, preventDefaults, false);
+        });
+
+        ['dragenter', 'dragover'].forEach(eventName => {
+            dropZone.addEventListener(eventName, highlight, false);
+        });
+
+        ['dragleave', 'drop'].forEach(eventName => {
+            dropZone.addEventListener(eventName, unhighlight, false);
+        });
+
+        dropZone.addEventListener('drop', handleDrop, false);
+        dropZone.addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', handleFiles);
+
+        function preventDefaults(e) { e.preventDefault(); e.stopPropagation(); }
+        function highlight(e) { dropZone.classList.add('border-indigo-400', 'bg-indigo-50'); }
+        function unhighlight(e) { dropZone.classList.remove('border-indigo-400', 'bg-indigo-50'); }
+
+        function handleDrop(e) {
+            const dt = e.dataTransfer;
+            const files = dt.files;
+            handleFiles({ target: { files } });
+        }
+
+        async function handleFiles(e) {
+            const files = e.target.files;
+            if (!files.length) return;
+
+            dropContent.classList.add('hidden');
+            uploadProgress.classList.remove('hidden');
+            progressBar.style.width = '0%';
+            progressText.textContent = '准备上传...';
+
+            const formData = new FormData();
+            for (const file of files) {
+                if (file.size > 20 * 1024 * 1024) {
+                    alert('文件 ' + file.name + ' 超过 20MB 限制');
+                    continue;
+                }
+                formData.append('files', file);
+            }
+
+            try {
+                let progress = 0;
+                const progressInterval = setInterval(() => {
+                    progress = Math.min(progress + Math.random() * 15, 90);
+                    progressBar.style.width = progress + '%';
+                    progressText.textContent = '上传中... ' + Math.round(progress) + '%';
+                }, 100);
+
+                const resp = await fetch('/media/upload', { method: 'POST', body: formData });
+
+                clearInterval(progressInterval);
+                progressBar.style.width = '100%';
+                progressText.textContent = '上传完成！';
+
+                if (resp.ok || resp.redirected) {
+                    setTimeout(() => {
+                        dropContent.classList.remove('hidden');
+                        uploadProgress.classList.add('hidden');
+                        fileInput.value = '';
+                        renderArticleMedia();
+                        if (!document.getElementById('tab-all-media').classList.contains('hidden')) {
+                            loadAllMedia(true);
+                        }
+                    }, 800);
+                } else {
+                    throw new Error('Upload failed');
+                }
+            } catch (err) {
+                console.error(err);
+                progressText.textContent = '上传失败，请重试';
+                progressBar.style.background = '#ef4444';
+                setTimeout(() => {
+                    dropContent.classList.remove('hidden');
+                    uploadProgress.classList.add('hidden');
+                    progressBar.style.background = '';
+                    fileInput.value = '';
+                }, 2000);
+            }
+        }
+
+        document.getElementById('refresh-media').addEventListener('click', () => loadAllMedia(true));
+
+        // Initial render
+        renderArticleMedia();
+
+        // Re-render article media when content changes
+        easyMDE.codemirror.on('change', () => {
+            clearTimeout(window._mediaRenderTimer);
+            window._mediaRenderTimer = setTimeout(renderArticleMedia, 300);
+        });
+
+        // --- AI Beautify ---
+        const aiBtn = document.getElementById('ai-beautify-btn');
+        if (aiBtn) {
+            aiBtn.addEventListener('click', async function() {
+                const btn = this;
+                const btnText = document.getElementById('ai-btn-text');
+                const content = easyMDE.value();
+                const prompt = document.getElementById('ai-prompt')?.value || '请美化以下 Markdown 文章内容，改善排版、语法和表达，保持原意不变。只返回美化后的 Markdown 内容，不要添加任何解释。';
+
+                if (!content.trim()) {
+                    alert('请先输入文章内容');
+                    return;
+                }
+
+                if (!confirm('确定要使用 AI 美化文章内容吗？当前内容将被替换。')) {
+                    return;
+                }
+
+                // Disable button and show loading state
+                btn.disabled = true;
+                btn.classList.add('opacity-75', 'cursor-not-allowed');
+                if (btnText) btnText.textContent = 'AI 处理中...';
+
+                try {
+                    const resp = await fetch('/api/beautify', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify({ content, prompt }),
+                    });
+
+                    if (!resp.ok) {
+                        const errorText = await resp.text();
+                        throw new Error('服务器返回错误状态: ' + resp.status + ' - ' + errorText);
+                    }
+
+                    const result = await resp.json();
+
+                    if (result.error) {
+                        alert('AI 美化失败：' + result.error);
+                    } else if (result.content) {
+                        // Update content directly via CodeMirror
+                        const textarea = document.getElementById('content');
+                        if (textarea && easyMDE && easyMDE.codemirror) {
+                            // Update the underlying textarea
+                            textarea.value = result.content;
+                            // Update CodeMirror display
+                            easyMDE.codemirror.setValue(result.content);
+                        } else if (textarea) {
+                            // Fallback: just update textarea
+                            textarea.value = result.content;
+                        }
+
+                        // Update counts
+                        try {
+                            updateCounts();
+                        } catch (e) {
+                            console.error('updateCounts() failed:', e);
+                        }
+
+                        // Update media grid
+                        try {
+                            renderArticleMedia();
+                        } catch (e) {
+                            console.error('renderArticleMedia() failed:', e);
+                        }
+
+                        alert('AI 美化完成！');
+                    } else {
+                        alert('AI 返回了空内容');
+                    }
+                } catch (err) {
+                    console.error('AI beautify error:', err);
+                    alert('AI 美化请求失败：' + err.message);
+                } finally {
+                    btn.disabled = false;
+                    btn.classList.remove('opacity-75', 'cursor-not-allowed');
+                    if (btnText) btnText.textContent = '开始美化';
+                }
+            });
+        }
+
+        // Prompt presets
+        document.querySelectorAll('.prompt-preset').forEach(btn => {
+            btn.addEventListener('click', function() {
+                const promptTextarea = document.getElementById('ai-prompt');
+                if (promptTextarea) {
+                    promptTextarea.value = this.dataset.prompt;
+                }
+            });
         });
     </script>
 </body>

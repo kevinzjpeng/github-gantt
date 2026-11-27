@@ -9,13 +9,69 @@
             <button onclick="toggleSidebar()" class="md:hidden text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
         </div>
         <nav class="mt-4 overflow-y-auto h-[calc(100vh-64px)]">
-            <a href="/admin" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "dashboard" %}bg-gray-700{% endif %}">📊 仪表盘</a>
-            <a href="/admin/users" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "users" %}bg-gray-700{% endif %}">👥 用户管理</a>
-            <a href="/admin/roles" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "roles" %}bg-gray-700{% endif %}">🔐 角色管理</a>
-            <a href="/admin/articles" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "articles" %}bg-gray-700{% endif %}">📝 文章管理</a>
-            <a href="/admin/categories" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "categories" %}bg-gray-700{% endif %}">📁 分类管理</a>
-            <a href="/admin/media" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "media" %}bg-gray-700{% endif %}">🖼️ 媒体管理</a>
-            <a href="/admin/settings" class="block px-4 py-3 hover:bg-gray-700 {% if active_page == "settings" %}bg-gray-700{% endif %}">⚙️ 系统设置</a>
+            <!-- 内容管理 -->
+            <div class="sidebar-section">
+                <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('content')">
+                    <span class="flex items-center gap-2">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                        <span>📄 内容管理</span>
+                    </span>
+                    <svg id="content-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                </button>
+                <div id="content-section" class="sidebar-section-content">
+                    <a href="/admin/articles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "articles" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">📝 文章管理</a>
+                    <a href="/admin/categories" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "categories" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">📁 分类管理</a>
+                    <a href="/admin/media" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "media" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">🖼️ 媒体管理</a>
+                    <a href="/admin/projects" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "projects" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">📂 项目管理</a>
+                </div>
+            </div>
+
+            <!-- 系统管理 -->
+            <div class="sidebar-section">
+                <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('system')">
+                    <span class="flex items-center gap-2">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                        <span>⚙️ 系统管理</span>
+                    </span>
+                    <svg id="system-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                </button>
+                <div id="system-section" class="sidebar-section-content">
+                    <a href="/admin/users" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "users" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">👥 用户管理</a>
+                    <a href="/admin/roles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "roles" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">🔐 角色管理</a>
+                    <a href="/admin/settings" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "settings" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">⚙️ 系统设置</a>
+                    <a href="/admin/backups" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "backups" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">💾 备份管理</a>
+                    <a href="/admin/mcp" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "mcp" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">🤖 MCP 设置</a>
+                </div>
+            </div>
+
+            <!-- 项目管理 -->
+            <div class="sidebar-section">
+                <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('project')">
+                    <span class="flex items-center gap-2">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path></svg>
+                        <span>📦 项目管理</span>
+                    </span>
+                    <svg id="project-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                </button>
+                <div id="project-section" class="sidebar-section-content">
+                    <a href="/admin/projects" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 {% if active_page == "projects" %}bg-gray-700 text-white{% else %}text-gray-300{% endif %} text-sm">📂 项目列表</a>
+                </div>
+            </div>
+
+            <!-- 任务管理 -->
+            <div class="sidebar-section">
+                <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('task')">
+                    <span class="flex items-center gap-2">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"></path></svg>
+                        <span>📋 任务管理</span>
+                    </span>
+                    <svg id="task-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                </button>
+                <div id="task-section" class="sidebar-section-content">
+                    <a href="/admin/tasks" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">📝 任务列表</a>
+                </div>
+            </div>
+
             <hr class="my-4 border-gray-700">
             <a href="/" class="block px-4 py-3 hover:bg-gray-700">🏠 返回首页</a>
             <form action="/logout" method="post">
@@ -44,6 +100,30 @@ function toggleSidebar() {
     sidebar.classList.toggle('-translate-x-full');
     overlay.classList.toggle('hidden');
 }
+
+function toggleSection(sectionId) {
+    const content = document.getElementById(sectionId + '-section');
+    const chevron = document.getElementById(sectionId + '-chevron');
+
+    if (content.classList.contains('hidden')) {
+        content.classList.remove('hidden');
+        chevron.classList.add('rotate-180');
+    } else {
+        content.classList.add('hidden');
+        chevron.classList.remove('rotate-180');
+    }
+}
+
+// Default: expand content management section
+document.addEventListener('DOMContentLoaded', function() {
+    // Keep all sections collapsed by default, or expand first one
+    const firstSection = document.getElementById('content-section');
+    const firstChevron = document.getElementById('content-chevron');
+    if (firstSection && firstChevron) {
+        firstSection.classList.remove('hidden');
+        firstChevron.classList.add('rotate-180');
+    }
+});
 </script>
 {% endmacro %}
 

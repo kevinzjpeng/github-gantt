@@ -1,0 +1,1608 @@
+#![allow(dead_code)]
+
+use chrono::{Datelike, Duration, NaiveDate, Utc};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectMemberRole {
+    Owner,
+    Member,
+}
+
+impl ProjectMemberRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "owner" => Ok(Self::Owner),
+            "member" => Ok(Self::Member),
+            _ => Err(format!("Unknown project member role: {}", value)),
+        }
+    }
+}
+
+impl fmt::Display for ProjectMemberRole {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Owner => "负责人",
+            Self::Member => "成员",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Todo,
+    InProgress,
+    InReview,
+    Done,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "todo" => Ok(Self::Todo),
+            "in_progress" => Ok(Self::InProgress),
+            "in_review" => Ok(Self::InReview),
+            "done" => Ok(Self::Done),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(format!("Unknown task status: {}", value)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPriority {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+impl TaskPriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "urgent" => Ok(Self::Urgent),
+            _ => Err(format!("Unknown task priority: {}", value)),
+        }
+    }
+}
+
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Todo => "待办",
+            Self::InProgress => "进行中",
+            Self::InReview => "待验收",
+            Self::Done => "已完成",
+            Self::Cancelled => "已取消",
+        })
+    }
+}
+
+impl fmt::Display for TaskPriority {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::Urgent => "紧急",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRecord {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub priority: TaskPriority,
+    pub assignee_id: Option<i64>,
+    pub start_date: Option<String>,
+    pub due_date: Option<String>,
+    pub created_by_id: Option<i64>,
+    pub created_by_name: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+impl TaskRecord {
+    pub fn start_date_value(&self) -> String {
+        self.start_date.clone().unwrap_or_default()
+    }
+
+    pub fn due_date_value(&self) -> String {
+        self.due_date.clone().unwrap_or_default()
+    }
+
+    pub fn completed_at_value(&self) -> String {
+        self.completed_at.clone().unwrap_or_else(|| "-".to_string())
+    }
+
+    pub fn assignee_id_value(&self) -> String {
+        self.assignee_id
+            .map(|assignee_id| assignee_id.to_string())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectMember {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub role: ProjectMemberRole,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectAccess {
+    pub user_id: i64,
+    pub project_id: i64,
+    pub is_admin: bool,
+    pub member_role: Option<ProjectMemberRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAction {
+    View,
+    ManageMembers,
+    CreateTask,
+    EditTask,
+    AssignTask,
+    CancelTask,
+    Comment,
+}
+
+impl ProjectAccess {
+    pub fn is_member(&self) -> bool {
+        self.member_role.is_some()
+    }
+
+    pub fn can(&self, action: ProjectAction) -> bool {
+        if self.is_admin {
+            return true;
+        }
+
+        match action {
+            ProjectAction::View | ProjectAction::Comment => self.is_member(),
+            ProjectAction::ManageMembers
+            | ProjectAction::CreateTask
+            | ProjectAction::EditTask
+            | ProjectAction::AssignTask
+            | ProjectAction::CancelTask => self.member_role == Some(ProjectMemberRole::Owner),
+        }
+    }
+}
+
+pub fn project_member_role(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+) -> Result<Option<ProjectMemberRole>, String> {
+    let role = conn
+        .query_row(
+            "SELECT role FROM project_members WHERE project_id = ?1 AND user_id = ?2",
+            params![project_id, user_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to load project membership: {}", error))?;
+
+    match role {
+        None => Ok(None),
+        Some(role) => ProjectMemberRole::parse(&role).map(Some),
+    }
+}
+
+pub fn build_project_access(
+    conn: &Connection,
+    user_id: i64,
+    project_id: i64,
+    is_admin: bool,
+) -> Result<ProjectAccess, String> {
+    let member_role = project_member_role(conn, project_id, user_id)?;
+    Ok(ProjectAccess {
+        user_id,
+        project_id,
+        is_admin,
+        member_role,
+    })
+}
+
+pub fn can_update_task_status(access: &ProjectAccess, assignee_id: Option<i64>) -> bool {
+    access.is_admin
+        || access.member_role == Some(ProjectMemberRole::Owner)
+        || assignee_id == Some(access.user_id)
+}
+
+pub fn project_exists(conn: &Connection, project_id: i64) -> Result<bool, String> {
+    let value: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [project_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to load project: {}", error))?;
+    Ok(value != 0)
+}
+
+pub fn get_task(conn: &Connection, task_id: i64) -> Result<Option<TaskRecord>, String> {
+    conn.query_row(
+        "SELECT id, project_id, title, description, status, priority, assignee_id,
+                start_date, due_date, created_by_id, created_by_name, created_at,
+                updated_at, completed_at
+         FROM tasks WHERE id = ?1",
+        [task_id],
+        map_task,
+    )
+    .optional()
+    .map_err(|error| format!("Failed to load task: {}", error))
+}
+
+fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let status: String = row.get(4)?;
+    let priority: String = row.get(5)?;
+    let status = TaskStatus::parse(&status).map_err(|error| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
+    })?;
+    let priority = TaskPriority::parse(&priority).map_err(|error| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
+    })?;
+
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        description: row.get(3)?,
+        status,
+        priority,
+        assignee_id: row.get(6)?,
+        start_date: row.get(7)?,
+        due_date: row.get(8)?,
+        created_by_id: row.get(9)?,
+        created_by_name: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        completed_at: row.get(13)?,
+    })
+}
+
+pub fn count_tasks_for_project(conn: &Connection, project_id: i64) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE project_id = ?1",
+        [project_id],
+        |row| row.get(0),
+    )
+    .map_err(|error| format!("Failed to count project tasks: {}", error))
+}
+
+pub fn add_project_member(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+    role: ProjectMemberRole,
+) -> Result<(), String> {
+    if !project_exists(conn, project_id)? {
+        return Err("Project does not exist".to_string());
+    }
+
+    let user_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)",
+            [user_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to load user: {}", error))?;
+    if user_exists == 0 {
+        return Err("User does not exist".to_string());
+    }
+
+    conn.execute(
+        "INSERT INTO project_members (project_id, user_id, role)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(project_id, user_id) DO UPDATE SET role = excluded.role",
+        params![project_id, user_id, role.as_str()],
+    )
+    .map_err(|error| format!("Failed to save project membership: {}", error))?;
+    Ok(())
+}
+
+pub fn ensure_project_owner(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+) -> Result<(), String> {
+    add_project_member(conn, project_id, user_id, ProjectMemberRole::Owner)
+}
+
+pub fn remove_project_member(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+) -> Result<(), String> {
+    let current_role = project_member_role(conn, project_id, user_id)?;
+    if current_role == Some(ProjectMemberRole::Owner) {
+        let owner_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'owner'",
+                [project_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Failed to count project owners: {}", error))?;
+        if owner_count <= 1 {
+            return Err("A project must retain at least one owner".to_string());
+        }
+    }
+
+    conn.execute(
+        "DELETE FROM project_members WHERE project_id = ?1 AND user_id = ?2",
+        params![project_id, user_id],
+    )
+    .map_err(|error| format!("Failed to remove project member: {}", error))?;
+    Ok(())
+}
+
+pub fn list_project_members(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Vec<ProjectMember>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT pm.user_id, u.username, u.display_name, pm.role
+             FROM project_members pm
+             JOIN users u ON u.id = pm.user_id
+             WHERE pm.project_id = ?1
+             ORDER BY CASE pm.role WHEN 'owner' THEN 0 ELSE 1 END, u.display_name, u.username",
+        )
+        .map_err(|error| format!("Failed to prepare project members: {}", error))?;
+
+    let rows = statement
+        .query_map([project_id], |row| {
+            let role: String = row.get(3)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                role,
+            ))
+        })
+        .map_err(|error| format!("Failed to query project members: {}", error))?;
+
+    rows.map(|row| {
+        row.map_err(|error| format!("Failed to read project member: {}", error))
+            .and_then(|(user_id, username, display_name, role)| {
+                ProjectMemberRole::parse(&role).map(|role| ProjectMember {
+                    user_id,
+                    username,
+                    display_name,
+                    role,
+                })
+            })
+    })
+    .collect()
+}
+
+pub fn validate_assignee_is_project_member(
+    conn: &Connection,
+    project_id: i64,
+    assignee_id: Option<i64>,
+) -> Result<(), String> {
+    let Some(assignee_id) = assignee_id else {
+        return Ok(());
+    };
+
+    if project_member_role(conn, project_id, assignee_id)?.is_none() {
+        return Err("Task assignee must be a project member".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskInput {
+    pub project_id: i64,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: String,
+    pub assignee_id: Option<i64>,
+    pub start_date: String,
+    pub due_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskView {
+    pub id: i64,
+    pub project_id: i64,
+    pub project_name: String,
+    pub title: String,
+    pub status: TaskStatus,
+    pub priority: TaskPriority,
+    pub assignee_id: Option<i64>,
+    pub assignee_name: String,
+    pub due_date: Option<String>,
+    pub overdue: bool,
+    pub can_update: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskFilters {
+    pub project_id: Option<i64>,
+    pub assignee_id: Option<i64>,
+    pub status: String,
+    pub priority: String,
+    pub keyword: String,
+    pub overdue: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskComment {
+    pub id: i64,
+    pub author_name: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskActivity {
+    pub id: i64,
+    pub actor_name: String,
+    pub action: String,
+    pub details: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSummary {
+    pub total_tasks: i64,
+    pub todo_count: i64,
+    pub in_progress_count: i64,
+    pub in_review_count: i64,
+    pub done_count: i64,
+    pub cancelled_count: i64,
+    pub overdue_count: i64,
+    pub completion_percent: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserOption {
+    pub id: i64,
+    pub display_name: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectOption {
+    pub id: i64,
+    pub name: String,
+}
+
+fn normalize_date(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().count() != 10 {
+        return Err("日期必须使用 YYYY-MM-DD 格式".to_string());
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn validate_text(value: &str, minimum: usize, maximum: usize, label: &str) -> Result<(), String> {
+    let length = value.trim().chars().count();
+    if length < minimum || length > maximum {
+        return Err(format!(
+            "{}长度必须在 {} 到 {} 个字符之间",
+            label, minimum, maximum
+        ));
+    }
+    Ok(())
+}
+
+fn in_transaction<T, F>(conn: &Connection, operation: F) -> Result<T, String>
+where
+    F: FnOnce(&Connection) -> Result<T, String>,
+{
+    conn.execute_batch("SAVEPOINT task_service")
+        .map_err(|error| format!("Failed to start task transaction: {}", error))?;
+
+    match operation(conn) {
+        Ok(value) => {
+            conn.execute_batch("RELEASE SAVEPOINT task_service")
+                .map_err(|error| format!("Failed to commit task transaction: {}", error))?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT task_service");
+            let _ = conn.execute_batch("RELEASE SAVEPOINT task_service");
+            Err(error)
+        }
+    }
+}
+
+fn completed_at_for_status(status: TaskStatus, existing: Option<String>) -> Option<String> {
+    if status != TaskStatus::Done {
+        return None;
+    }
+    Some(existing.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string()))
+}
+
+fn log_activity(
+    conn: &Connection,
+    task_id: i64,
+    actor_id: i64,
+    actor_name: &str,
+    action: &str,
+    details: Value,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO task_activities (task_id, actor_id, actor_name, action, details) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![task_id, actor_id, actor_name, action, details.to_string()],
+    )
+    .map_err(|error| format!("Failed to record task activity: {}", error))?;
+    Ok(())
+}
+
+pub fn create_task(
+    conn: &Connection,
+    input: TaskInput,
+    access: &ProjectAccess,
+) -> Result<TaskRecord, String> {
+    if !access.can(ProjectAction::CreateTask) {
+        return Err("无权限创建任务".to_string());
+    }
+    validate_text(&input.title, 1, 200, "任务标题")?;
+    validate_text(input.description.trim(), 0, 20000, "任务描述")?;
+    validate_assignee_is_project_member(conn, input.project_id, input.assignee_id)?;
+
+    let status = TaskStatus::parse(&input.status)?;
+    let priority = TaskPriority::parse(&input.priority)?;
+    let start_date = normalize_date(&input.start_date)?;
+    let due_date = normalize_date(&input.due_date)?;
+    let completed_at = completed_at_for_status(status, None);
+    let actor_name = actor_name_for_user(conn, access.user_id)?;
+
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "INSERT INTO tasks (
+                project_id, title, description, status, priority, assignee_id,
+                start_date, due_date, created_by_id, created_by_name, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                input.project_id,
+                input.title.trim(),
+                input.description,
+                status.as_str(),
+                priority.as_str(),
+                input.assignee_id,
+                start_date,
+                due_date,
+                access.user_id,
+                actor_name,
+                completed_at
+            ],
+        )
+        .map_err(|error| format!("Failed to create task: {}", error))?;
+
+        let task_id = conn.last_insert_rowid();
+        log_activity(
+            conn,
+            task_id,
+            access.user_id,
+            &actor_name,
+            "created",
+            json!({ "status": status.as_str(), "priority": priority.as_str() }),
+        )?;
+        get_task(conn, task_id)?.ok_or_else(|| "Created task could not be loaded".to_string())
+    })
+}
+
+pub fn update_task_fields(
+    conn: &Connection,
+    task_id: i64,
+    input: TaskInput,
+    access: &ProjectAccess,
+) -> Result<TaskRecord, String> {
+    let task = get_task(conn, task_id)?.ok_or_else(|| "Task not found".to_string())?;
+    if task.project_id != input.project_id || !access.can(ProjectAction::EditTask) {
+        return Err("无权限编辑任务".to_string());
+    }
+    validate_text(&input.title, 1, 200, "任务标题")?;
+    validate_text(input.description.trim(), 0, 20000, "任务描述")?;
+    validate_assignee_is_project_member(conn, input.project_id, input.assignee_id)?;
+
+    let status = TaskStatus::parse(&input.status)?;
+    let priority = TaskPriority::parse(&input.priority)?;
+    let start_date = normalize_date(&input.start_date)?;
+    let due_date = normalize_date(&input.due_date)?;
+    let completed_at = completed_at_for_status(status, task.completed_at);
+    let mut changes = serde_json::Map::new();
+
+    if task.title != input.title.trim() {
+        changes.insert("title".to_string(), json!(input.title.trim()));
+    }
+    if task.description != input.description {
+        changes.insert("description".to_string(), json!("changed"));
+    }
+    if task.status != status {
+        changes.insert("status".to_string(), json!(status.as_str()));
+    }
+    if task.priority != priority {
+        changes.insert("priority".to_string(), json!(priority.as_str()));
+    }
+    if task.assignee_id != input.assignee_id {
+        changes.insert("assignee_id".to_string(), json!(input.assignee_id));
+    }
+    if task.start_date != start_date {
+        changes.insert("start_date".to_string(), json!(start_date));
+    }
+    if task.due_date != due_date {
+        changes.insert("due_date".to_string(), json!(due_date));
+    }
+    let actor_name = actor_name_for_user(conn, access.user_id)?;
+
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "UPDATE tasks SET title=?1, description=?2, status=?3, priority=?4, assignee_id=?5,
+             start_date=?6, due_date=?7, completed_at=?8, updated_at=CURRENT_TIMESTAMP
+             WHERE id=?9",
+            params![
+                input.title.trim(),
+                input.description,
+                status.as_str(),
+                priority.as_str(),
+                input.assignee_id,
+                start_date,
+                due_date,
+                completed_at,
+                task_id
+            ],
+        )
+        .map_err(|error| format!("Failed to update task: {}", error))?;
+
+        log_activity(
+            conn,
+            task_id,
+            access.user_id,
+            &actor_name,
+            "updated",
+            Value::Object(changes),
+        )?;
+        get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
+    })
+}
+
+pub fn update_task_status(
+    conn: &Connection,
+    task_id: i64,
+    status: &str,
+    access: &ProjectAccess,
+) -> Result<TaskRecord, String> {
+    let task = get_task(conn, task_id)?.ok_or_else(|| "Task not found".to_string())?;
+    let project_access =
+        build_project_access(conn, access.user_id, task.project_id, access.is_admin)?;
+    if !can_update_task_status(&project_access, task.assignee_id) {
+        return Err("无权限更新任务状态".to_string());
+    }
+
+    let status = TaskStatus::parse(status)?;
+    let completed_at = completed_at_for_status(status, task.completed_at);
+    let actor_name = actor_name_for_user(conn, access.user_id)?;
+
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "UPDATE tasks SET status=?1, completed_at=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?3",
+            params![status.as_str(), completed_at, task_id],
+        )
+        .map_err(|error| format!("Failed to update task status: {}", error))?;
+
+        log_activity(
+            conn,
+            task_id,
+            access.user_id,
+            &actor_name,
+            "status_changed",
+            json!({ "from": task.status.as_str(), "to": status.as_str() }),
+        )?;
+        get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
+    })
+}
+
+pub fn add_task_comment(
+    conn: &Connection,
+    task_id: i64,
+    content: &str,
+    access: &ProjectAccess,
+) -> Result<(), String> {
+    let task = get_task(conn, task_id)?.ok_or_else(|| "Task not found".to_string())?;
+    let project_access =
+        build_project_access(conn, access.user_id, task.project_id, access.is_admin)?;
+    if !project_access.can(ProjectAction::Comment) {
+        return Err("无权限评论任务".to_string());
+    }
+    validate_text(content, 1, 5000, "评论内容")?;
+    let actor_name = actor_name_for_user(conn, access.user_id)?;
+
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author_id, author_name, content) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                task_id,
+                access.user_id,
+                actor_name,
+                content.trim()
+            ],
+        )
+        .map_err(|error| format!("Failed to add comment: {}", error))?;
+
+        log_activity(
+            conn,
+            task_id,
+            access.user_id,
+            &actor_name,
+            "commented",
+            json!({}),
+        )
+    })
+}
+
+fn actor_name_for_user(conn: &Connection, user_id: i64) -> Result<String, String> {
+    conn.query_row(
+        "SELECT display_name FROM users WHERE id = ?1",
+        [user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| format!("Failed to load actor name: {}", error))?
+    .ok_or_else(|| "Actor user not found".to_string())
+}
+
+pub fn list_tasks(
+    conn: &Connection,
+    filters: &TaskFilters,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<Vec<TaskView>, String> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let keyword = filters.keyword.trim();
+    let keyword_like = format!("%{}%", keyword);
+    let status = Some(filters.status.trim()).filter(|value| !value.is_empty());
+    let priority = Some(filters.priority.trim()).filter(|value| !value.is_empty());
+    if let Some(status) = status {
+        TaskStatus::parse(status)?;
+    }
+    if let Some(priority) = priority {
+        TaskPriority::parse(priority)?;
+    }
+
+    let mut statement = conn
+        .prepare(
+            "SELECT t.id, t.project_id, p.name, t.title, t.status, t.priority,
+                    t.assignee_id, COALESCE(u.display_name, '未分配'), t.due_date,
+                    CASE WHEN :include_admin = 1 OR t.assignee_id = :user_id OR EXISTS (
+                        SELECT 1 FROM project_members pm_owner
+                        WHERE pm_owner.project_id = t.project_id
+                          AND pm_owner.user_id = :user_id
+                          AND pm_owner.role = 'owner'
+                    ) THEN 1 ELSE 0 END AS can_update
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             LEFT JOIN users u ON u.id = t.assignee_id
+             WHERE (:include_admin = 1 OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = t.project_id AND pm.user_id = :user_id
+                   ))
+               AND (:project_id IS NULL OR t.project_id = :project_id)
+               AND (:assignee_id IS NULL OR t.assignee_id = :assignee_id)
+               AND (:status IS NULL OR t.status = :status)
+               AND (:priority IS NULL OR t.priority = :priority)
+               AND (:keyword = '' OR t.title LIKE :keyword_like OR t.description LIKE :keyword_like)
+               AND (:overdue = 0 OR (t.due_date IS NOT NULL AND t.due_date < :today AND t.status NOT IN ('done', 'cancelled')))
+             ORDER BY CASE t.priority
+                        WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
+                        WHEN 'medium' THEN 3 ELSE 4
+                      END,
+                      t.due_date IS NULL, t.due_date, t.id DESC",
+        )
+        .map_err(|error| format!("Failed to prepare task list: {}", error))?;
+
+    let rows = statement
+        .query_map(
+            named_params! {
+                ":user_id": user_id,
+                ":include_admin": is_admin as i64,
+                ":project_id": filters.project_id,
+                ":assignee_id": filters.assignee_id,
+                ":status": status,
+                ":priority": priority,
+                ":keyword": keyword,
+                ":keyword_like": keyword_like,
+                ":overdue": filters.overdue as i64,
+                ":today": today
+            },
+            map_task_view,
+        )
+        .map_err(|error| format!("Failed to query tasks: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read tasks: {}", error))
+}
+
+fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
+    let status: String = row.get(4)?;
+    let priority: String = row.get(5)?;
+    let due_date: Option<String> = row.get(8)?;
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let status = TaskStatus::parse(&status).map_err(|error| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
+    })?;
+    let priority = TaskPriority::parse(&priority).map_err(|error| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
+    })?;
+
+    Ok(TaskView {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        project_name: row.get(2)?,
+        title: row.get(3)?,
+        status,
+        priority,
+        assignee_id: row.get(6)?,
+        assignee_name: row.get(7)?,
+        overdue: due_date.as_deref().unwrap_or_default() < today.as_str()
+            && !matches!(status, TaskStatus::Done | TaskStatus::Cancelled),
+        due_date,
+        can_update: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+pub fn list_project_tasks(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<Vec<TaskView>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT t.id, t.project_id, p.name, t.title, t.status, t.priority,
+                    t.assignee_id, COALESCE(u.display_name, '未分配'), t.due_date,
+                    CASE WHEN ?3 = 1 OR t.assignee_id = ?2 OR EXISTS (
+                        SELECT 1 FROM project_members pm_owner
+                        WHERE pm_owner.project_id = t.project_id
+                          AND pm_owner.user_id = ?2
+                          AND pm_owner.role = 'owner'
+                    ) THEN 1 ELSE 0 END AS can_update
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             LEFT JOIN users u ON u.id = t.assignee_id
+             WHERE t.project_id = ?1
+               AND (?3 = 1 OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = t.project_id AND pm.user_id = ?2
+                   ))
+             ORDER BY CASE t.priority
+                        WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
+                        WHEN 'medium' THEN 3 ELSE 4
+                      END,
+                      t.due_date IS NULL, t.due_date, t.id DESC",
+        )
+        .map_err(|error| format!("Failed to prepare project tasks: {}", error))?;
+
+    let rows = statement
+        .query_map(params![project_id, user_id, is_admin as i64], map_task_view)
+        .map_err(|error| format!("Failed to query project tasks: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read project tasks: {}", error))
+}
+
+pub fn list_comments(conn: &Connection, task_id: i64) -> Result<Vec<TaskComment>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, author_name, content, created_at
+             FROM task_comments WHERE task_id = ?1 ORDER BY created_at, id",
+        )
+        .map_err(|error| format!("Failed to prepare comments: {}", error))?;
+
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok(TaskComment {
+                id: row.get(0)?,
+                author_name: row.get(1)?,
+                content: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query comments: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read comments: {}", error))
+}
+
+pub fn list_activities(conn: &Connection, task_id: i64) -> Result<Vec<TaskActivity>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, actor_name, action, details, created_at
+             FROM task_activities WHERE task_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 100",
+        )
+        .map_err(|error| format!("Failed to prepare activities: {}", error))?;
+
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok(TaskActivity {
+                id: row.get(0)?,
+                actor_name: row.get(1)?,
+                action: row.get(2)?,
+                details: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query activities: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read activities: {}", error))
+}
+
+pub fn project_summary(conn: &Connection, project_id: i64) -> Result<ProjectSummary, String> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    conn.query_row(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN status='todo' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status='in_progress' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status='in_review' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status='done' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN due_date IS NOT NULL AND due_date < ?2 AND status NOT IN ('done','cancelled') THEN 1 ELSE 0 END),
+                CASE WHEN COUNT(*) - SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) = 0
+                     THEN 0
+                     ELSE ROUND(100.0 * SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) /
+                                (COUNT(*) - SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END)))
+                END
+         FROM tasks WHERE project_id = ?1",
+        params![project_id, today],
+        |row| {
+            let completion_percent: f64 = row.get(7)?;
+            Ok(ProjectSummary {
+                total_tasks: row.get(0)?,
+                todo_count: row.get(1)?,
+                in_progress_count: row.get(2)?,
+                in_review_count: row.get(3)?,
+                done_count: row.get(4)?,
+                cancelled_count: row.get(5)?,
+                overdue_count: row.get(6)?,
+                completion_percent: completion_percent.round() as i64,
+            })
+        },
+    )
+    .map_err(|error| format!("Failed to build project summary: {}", error))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectDetail {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub archived_at: Option<String>,
+}
+
+pub fn get_project_detail(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Option<ProjectDetail>, String> {
+    conn.query_row(
+        "SELECT id, name, COALESCE(description, ''), start_date, end_date, archived_at
+         FROM projects WHERE id = ?1",
+        [project_id],
+        |row| {
+            Ok(ProjectDetail {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                start_date: row.get(3)?,
+                end_date: row.get(4)?,
+                archived_at: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("Failed to load project: {}", error))
+}
+
+pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {
+    conn.query_row(
+        "SELECT id, name FROM projects WHERE id = ?1",
+        [project_id],
+        |row| {
+            Ok(ProjectOption {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("Failed to load project option: {}", error))
+}
+
+pub fn list_user_options(conn: &Connection) -> Result<Vec<UserOption>, String> {
+    let mut statement = conn
+        .prepare("SELECT id, display_name, username FROM users ORDER BY display_name, username")
+        .map_err(|error| format!("Failed to prepare user options: {}", error))?;
+
+    let rows = statement
+        .query_map([], |row| {
+            Ok(UserOption {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                username: row.get(2)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query user options: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read user options: {}", error))
+}
+
+pub fn list_project_options(
+    conn: &Connection,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<Vec<ProjectOption>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT p.id, p.name FROM projects p
+             WHERE ?2 = 1 OR EXISTS (
+                 SELECT 1 FROM project_members pm
+                 WHERE pm.project_id = p.id AND pm.user_id = ?1
+             )
+             ORDER BY p.name",
+        )
+        .map_err(|error| format!("Failed to prepare project options: {}", error))?;
+
+    let rows = statement
+        .query_map(params![user_id, is_admin as i64], |row| {
+            Ok(ProjectOption {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query project options: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read project options: {}", error))
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusColumn {
+    pub status: TaskStatus,
+    pub label: String,
+    pub tasks: Vec<TaskView>,
+}
+
+pub fn tasks_by_status(tasks: Vec<TaskView>) -> Vec<StatusColumn> {
+    let statuses = [
+        TaskStatus::Todo,
+        TaskStatus::InProgress,
+        TaskStatus::InReview,
+        TaskStatus::Done,
+        TaskStatus::Cancelled,
+    ];
+    let mut columns = Vec::with_capacity(statuses.len());
+    for status in statuses {
+        columns.push(StatusColumn {
+            label: status.to_string(),
+            status,
+            tasks: tasks
+                .iter()
+                .filter(|task| task.status == status)
+                .cloned()
+                .collect(),
+        });
+    }
+    columns
+}
+
+#[derive(Debug, Clone)]
+pub struct CalendarDay {
+    pub date: String,
+    pub day: i32,
+    pub in_month: bool,
+    pub is_today: bool,
+    pub tasks: Vec<TaskView>,
+}
+
+pub fn build_calendar(tasks: &[TaskView], month: &str) -> Result<Vec<Vec<CalendarDay>>, String> {
+    if month.len() != 7 || month.chars().nth(4) != Some('-') {
+        return Err("日历月份必须使用 YYYY-MM 格式".to_string());
+    }
+
+    let first = NaiveDate::parse_from_str(&format!("{}-01", month), "%Y-%m-%d")
+        .map_err(|_| "日历月份无效".to_string())?;
+    let start = first - Duration::days(first.weekday().num_days_from_sunday() as i64);
+    let today = Utc::now().date_naive();
+    let mut days = Vec::with_capacity(42);
+
+    for offset in 0..42 {
+        let date = start + Duration::days(offset);
+        let date_string = date.format("%Y-%m-%d").to_string();
+        days.push(CalendarDay {
+            day: date.day() as i32,
+            in_month: date.year() == first.year() && date.month() == first.month(),
+            is_today: date == today,
+            tasks: tasks
+                .iter()
+                .filter(|task| task.due_date.as_deref() == Some(date_string.as_str()))
+                .cloned()
+                .collect(),
+            date: date_string,
+        });
+    }
+
+    Ok(days.chunks(7).map(<[CalendarDay]>::to_vec).collect())
+}
+
+pub fn shift_month(month: &str, offset_months: i32) -> Result<String, String> {
+    let first = NaiveDate::parse_from_str(&format!("{}-01", month), "%Y-%m-%d")
+        .map_err(|_| "日历月份无效".to_string())?;
+    let year = first.year();
+    let month_number = first.month() as i32;
+    let mut target_year = year;
+    let mut target_month = month_number + offset_months;
+    while target_month < 1 {
+        target_month += 12;
+        target_year -= 1;
+    }
+    while target_month > 12 {
+        target_month -= 12;
+        target_year += 1;
+    }
+    NaiveDate::from_ymd_opt(target_year, target_month as u32, 1)
+        .map(|date| date.format("%Y-%m").to_string())
+        .ok_or_else(|| "目标月份无效".to_string())
+}
+
+pub fn current_month() -> String {
+    Utc::now().format("%Y-%m").to_string()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberWorkload {
+    pub user_id: i64,
+    pub display_name: String,
+    pub open_tasks: i64,
+    pub overdue_tasks: i64,
+    pub completed_tasks: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectActivity {
+    pub task_id: i64,
+    pub task_title: String,
+    pub actor_name: String,
+    pub action: String,
+    pub created_at: String,
+}
+
+pub fn project_member_load(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Vec<MemberWorkload>, String> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let mut statement = conn
+        .prepare(
+            "SELECT pm.user_id, u.display_name,
+                    SUM(CASE WHEN t.status NOT IN ('done','cancelled') THEN 1 ELSE 0 END) AS open_tasks,
+                    SUM(CASE WHEN t.due_date IS NOT NULL AND t.due_date < ?2 AND t.status NOT IN ('done','cancelled') THEN 1 ELSE 0 END) AS overdue_tasks,
+                    SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS completed_tasks
+             FROM project_members pm
+             JOIN users u ON u.id = pm.user_id
+             LEFT JOIN tasks t ON t.project_id = pm.project_id AND t.assignee_id = pm.user_id
+             WHERE pm.project_id = ?1
+             GROUP BY pm.user_id, u.display_name
+             ORDER BY SUM(CASE WHEN t.status NOT IN ('done','cancelled') THEN 1 ELSE 0 END) DESC, u.display_name",
+        )
+        .map_err(|error| format!("Failed to prepare member workload: {}", error))?;
+
+    let rows = statement
+        .query_map(params![project_id, today], |row| {
+            Ok(MemberWorkload {
+                user_id: row.get(0)?,
+                display_name: row.get(1)?,
+                open_tasks: row.get(2)?,
+                overdue_tasks: row.get(3)?,
+                completed_tasks: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query member workload: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read member workload: {}", error))
+}
+
+pub fn project_recent_activities(
+    conn: &Connection,
+    project_id: i64,
+    limit: i64,
+) -> Result<Vec<ProjectActivity>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT ta.task_id, t.title, ta.actor_name, ta.action, ta.created_at
+             FROM task_activities ta
+             JOIN tasks t ON t.id = ta.task_id
+             WHERE t.project_id = ?1
+             ORDER BY ta.created_at DESC, ta.id DESC
+             LIMIT ?2",
+        )
+        .map_err(|error| format!("Failed to prepare project activities: {}", error))?;
+
+    let rows = statement
+        .query_map(params![project_id, limit], |row| {
+            Ok(ProjectActivity {
+                task_id: row.get(0)?,
+                task_title: row.get(1)?,
+                actor_name: row.get(2)?,
+                action: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Failed to query project activities: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read project activities: {}", error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    fn initialized_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::initialize(&mut conn).unwrap();
+        conn
+    }
+
+    fn insert_user(conn: &Connection, username: &str, role: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role) VALUES (?1, 'test', ?1, ?2)",
+            params![username, role],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_project(conn: &Connection, name: &str) -> i64 {
+        conn.execute("INSERT INTO projects (name) VALUES (?1)", [name])
+            .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_task(conn: &Connection, project_id: i64, assignee_id: Option<i64>) -> i64 {
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, assignee_id) VALUES (?1, 'test task', ?2)",
+            params![project_id, assignee_id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn admin_has_full_access_without_membership() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "admin project");
+
+        let access = build_project_access(&conn, 1, project_id, true).unwrap();
+        assert!(access.can(ProjectAction::View));
+        assert!(access.can(ProjectAction::CreateTask));
+        assert!(access.can(ProjectAction::ManageMembers));
+    }
+
+    #[test]
+    fn project_roles_follow_the_approved_matrix() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "permissions");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        let outsider_id = insert_user(&conn, "outsider", "user");
+
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+
+        let owner = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let member = build_project_access(&conn, member_id, project_id, false).unwrap();
+        let outsider = build_project_access(&conn, outsider_id, project_id, false).unwrap();
+
+        assert!(owner.can(ProjectAction::ManageMembers));
+        assert!(owner.can(ProjectAction::AssignTask));
+        assert!(member.can(ProjectAction::View));
+        assert!(member.can(ProjectAction::Comment));
+        assert!(!member.can(ProjectAction::CreateTask));
+        assert!(!outsider.can(ProjectAction::View));
+    }
+
+    #[test]
+    fn assigned_member_can_only_update_their_task_status() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "task access");
+        let member_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        let access = build_project_access(&conn, member_id, project_id, false).unwrap();
+
+        let assigned = insert_task(&conn, project_id, Some(member_id));
+        let unassigned = insert_task(&conn, project_id, None);
+
+        assert!(can_update_task_status(&access, Some(member_id)));
+        assert!(!can_update_task_status(&access, Some(assigned)));
+        assert!(!can_update_task_status(&access, None));
+
+        let task = get_task(&conn, assigned).unwrap().unwrap();
+        assert_eq!(task.id, assigned);
+        assert_eq!(task.status, TaskStatus::Todo);
+        assert_eq!(task.priority, TaskPriority::Medium);
+        assert!(get_task(&conn, unassigned).unwrap().is_some());
+    }
+
+    #[test]
+    fn assignee_must_belong_to_the_project() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "assignee");
+        let outsider_id = insert_user(&conn, "outsider", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+
+        assert!(validate_assignee_is_project_member(&conn, project_id, None).is_ok());
+        assert!(validate_assignee_is_project_member(&conn, project_id, Some(member_id)).is_ok());
+        assert!(validate_assignee_is_project_member(&conn, project_id, Some(outsider_id)).is_err());
+    }
+
+    #[test]
+    fn last_project_owner_cannot_be_removed() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "owner retention");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+
+        assert!(remove_project_member(&conn, project_id, owner_id).is_err());
+
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Owner).unwrap();
+        remove_project_member(&conn, project_id, owner_id).unwrap();
+        let members = list_project_members(&conn, project_id).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, member_id);
+    }
+
+    #[test]
+    fn project_task_count_supports_deletion_protection() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "count tasks");
+        insert_task(&conn, project_id, None);
+        assert_eq!(count_tasks_for_project(&conn, project_id).unwrap(), 1);
+    }
+
+    fn task_input(project_id: i64, assignee_id: Option<i64>) -> TaskInput {
+        TaskInput {
+            project_id,
+            title: "implement phase 2".to_string(),
+            description: "detail".to_string(),
+            status: "todo".to_string(),
+            priority: "high".to_string(),
+            assignee_id,
+            start_date: "2026-11-27".to_string(),
+            due_date: "2026-12-01".to_string(),
+        }
+    }
+
+    #[test]
+    fn owner_creates_task_with_activity() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "create task");
+        let owner_id = insert_user(&conn, "owner", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+
+        let task = create_task(&conn, task_input(project_id, Some(owner_id)), &access).unwrap();
+        assert_eq!(task.project_id, project_id);
+        assert_eq!(task.priority, TaskPriority::High);
+
+        let activities = list_activities(&conn, task.id).unwrap();
+        assert_eq!(activities.len(), 1);
+        assert_eq!(activities[0].action, "created");
+    }
+
+    #[test]
+    fn member_cannot_create_task() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "member create");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        let access = build_project_access(&conn, member_id, project_id, false).unwrap();
+
+        assert!(create_task(&conn, task_input(project_id, Some(member_id)), &access).is_err());
+    }
+
+    #[test]
+    fn task_validation_rejects_bad_dates_and_assignees() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "validation");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let outsider_id = insert_user(&conn, "outsider", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let mut input = task_input(project_id, Some(owner_id));
+        input.due_date = "2026-12-01 00:00".to_string();
+        assert!(create_task(&conn, input, &access).is_err());
+
+        let mut input = task_input(project_id, Some(outsider_id));
+        input.due_date = "2026-12-01".to_string();
+        assert!(create_task(&conn, input, &access).is_err());
+    }
+
+    #[test]
+    fn status_changes_record_history_and_completion_date() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "status");
+        let owner_id = insert_user(&conn, "owner", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let task = create_task(&conn, task_input(project_id, Some(owner_id)), &access).unwrap();
+
+        let task = update_task_status(&conn, task.id, "done", &access).unwrap();
+        assert_eq!(task.status, TaskStatus::Done);
+        assert!(task.completed_at.is_some());
+        let activities = list_activities(&conn, task.id).unwrap();
+        assert_eq!(activities[0].action, "status_changed");
+
+        let task = update_task_status(&conn, task.id, "todo", &access).unwrap();
+        assert_eq!(task.status, TaskStatus::Todo);
+        assert_eq!(task.completed_at, None);
+    }
+
+    #[test]
+    fn comments_and_summary_use_project_permissions() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "summary");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        let owner = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let member = build_project_access(&conn, member_id, project_id, false).unwrap();
+        let task = create_task(&conn, task_input(project_id, Some(member_id)), &owner).unwrap();
+
+        add_task_comment(&conn, task.id, "progress update", &member).unwrap();
+        let comments = list_comments(&conn, task.id).unwrap();
+        assert_eq!(comments[0].content, "progress update");
+
+        update_task_status(&conn, task.id, "done", &member).unwrap();
+        let summary = project_summary(&conn, project_id).unwrap();
+        assert_eq!(summary.total_tasks, 1);
+        assert_eq!(summary.done_count, 1);
+        assert_eq!(summary.completion_percent, 100);
+    }
+
+    #[test]
+    fn project_tracking_aggregates_workload_and_recent_activity() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "tracking");
+        let member_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        let access = build_project_access(&conn, member_id, project_id, true).unwrap();
+        let mut input = task_input(project_id, Some(member_id));
+        input.due_date = "2020-01-01".to_string();
+        let task = create_task(&conn, input, &access).unwrap();
+        update_task_status(&conn, task.id, "in_progress", &access).unwrap();
+
+        let workload = project_member_load(&conn, project_id).unwrap();
+        assert_eq!(workload[0].open_tasks, 1);
+        assert_eq!(workload[0].overdue_tasks, 1);
+
+        let activities = project_recent_activities(&conn, project_id, 10).unwrap();
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].action, "status_changed");
+        assert_eq!(activities[0].task_id, task.id);
+    }
+
+    #[test]
+    fn board_groups_tasks_by_status() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "board");
+        let user_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, user_id, ProjectMemberRole::Owner).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, status) VALUES (?1, 'first', 'todo'), (?1, 'second', 'in_progress'), (?1, 'third', 'done')",
+            [project_id],
+        )
+        .unwrap();
+
+        let tasks = list_tasks(&conn, &TaskFilters::default(), user_id, false).unwrap();
+        let columns = tasks_by_status(tasks);
+        assert_eq!(columns.len(), 5);
+        assert_eq!(columns[0].tasks.len(), 1);
+        assert_eq!(columns[1].tasks.len(), 1);
+        assert_eq!(columns[3].tasks.len(), 1);
+        assert!(columns[0].tasks[0].can_update);
+    }
+
+    #[test]
+    fn calendar_places_due_tasks_in_week_cells() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "calendar");
+        let user_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, user_id, ProjectMemberRole::Owner).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, due_date) VALUES (?1, 'scheduled', '2026-12-05')",
+            [project_id],
+        )
+        .unwrap();
+        let tasks = list_tasks(&conn, &TaskFilters::default(), user_id, false).unwrap();
+
+        let weeks = build_calendar(&tasks, "2026-12").unwrap();
+        assert_eq!(weeks.len(), 6);
+        assert_eq!(weeks.iter().map(|week| week.len()).sum::<usize>(), 42);
+        assert_eq!(
+            weeks
+                .iter()
+                .flatten()
+                .filter(|day| day.date == "2026-12-05")
+                .flat_map(|day| day.tasks.iter())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn calendar_month_navigation_wraps_year() {
+        assert_eq!(shift_month("2026-12", 1).unwrap(), "2027-01");
+        assert_eq!(shift_month("2026-01", -1).unwrap(), "2025-12");
+    }
+
+    #[test]
+    fn filters_only_return_tasks_visible_to_the_user() {
+        let conn = initialized_conn();
+        let visible_project = insert_project(&conn, "visible");
+        let hidden_project = insert_project(&conn, "hidden");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, visible_project, member_id, ProjectMemberRole::Member).unwrap();
+        insert_task(&conn, visible_project, Some(member_id));
+        insert_task(&conn, hidden_project, None);
+
+        let tasks = list_tasks(&conn, &TaskFilters::default(), member_id, false).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].project_id, visible_project);
+    }
+}

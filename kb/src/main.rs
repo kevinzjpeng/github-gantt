@@ -1,15 +1,19 @@
+mod db;
+mod tasks;
+
 use askama::Template;
 use axum::{
     extract::{Form, Multipart, Path, Query, State},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use pulldown_cmark::{html, Parser};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json;
 use std::sync::{Arc, Mutex};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
@@ -33,6 +37,13 @@ struct ArticleForm {
     content: String,
     author: String,
     categories: Option<String>,
+    projects: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectForm {
+    name: String,
+    description: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +67,8 @@ struct SearchQuery {
 #[derive(Debug, Deserialize)]
 struct CategoryQuery {
     category: Option<String>,
+    author: Option<String>,
+    project: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +79,7 @@ struct User {
     role: String,
     feishu_open_id: Option<String>,
     avatar_url: Option<String>,
+    en_name: Option<String>,
 }
 
 // 飞书 OAuth 相关结构
@@ -115,6 +129,14 @@ struct Role {
     permissions: String,
 }
 
+#[derive(Debug, Clone)]
+struct Project {
+    id: i64,
+    name: String,
+    description: String,
+    article_count: i64,
+}
+
 #[derive(Debug, Deserialize)]
 struct RoleForm {
     name: String,
@@ -135,6 +157,7 @@ struct Article {
     categories: Vec<String>,
     tags: Vec<String>,
     images: Vec<String>,
+    projects: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +170,7 @@ struct MediaFile {
     uploaded_at: String,
     size_formatted: String,
     thumbnails: Vec<MediaThumbnail>,
+    referenced_by: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +333,54 @@ fn get_all_categories(db: &Connection) -> Vec<String> {
     cats
 }
 
+fn get_article_projects(db: &Connection, article_id: i64) -> Vec<String> {
+    let mut projects = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT p.name FROM projects p
+         JOIN article_projects ap ON p.id = ap.project_id
+         WHERE ap.article_id = ?
+         ORDER BY p.name"
+    ) {
+        if let Ok(rows) = stmt.query_map([article_id], |row| row.get::<_, String>(0)) {
+            projects = rows.filter_map(|r| r.ok()).collect();
+        }
+    }
+    projects
+}
+
+fn get_all_projects(db: &Connection) -> Vec<String> {
+    let mut projects = Vec::new();
+    if let Ok(mut stmt) = db.prepare("SELECT name FROM projects ORDER BY name") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            projects = rows.filter_map(|r| r.ok()).collect();
+        }
+    }
+    projects
+}
+
+fn get_all_projects_with_count(db: &Connection) -> Vec<Project> {
+    let mut projects = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT p.id, p.name, p.description, COUNT(ap.article_id) as article_count
+         FROM projects p
+         LEFT JOIN article_projects ap ON p.id = ap.project_id
+         GROUP BY p.id
+         ORDER BY p.name"
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                article_count: row.get(3)?,
+            })
+        }) {
+            projects = rows.filter_map(|r| r.ok()).collect();
+        }
+    }
+    projects
+}
+
 fn extract_images_from_content(content: &str) -> Vec<String> {
     let mut images = Vec::new();
 
@@ -363,6 +435,10 @@ struct ListTemplate {
     current_user: Option<User>,
     categories: Vec<String>,
     selected_category: Option<String>,
+    authors: Vec<String>,
+    selected_author: Option<String>,
+    projects: Vec<String>,
+    selected_project: Option<String>,
     site_title: String,
 }
 
@@ -383,6 +459,8 @@ struct EditTemplate {
     current_user: Option<User>,
     site_title: String,
     all_categories: Vec<String>,
+    all_projects: Vec<String>,
+    users: Vec<String>,
 }
 
 #[derive(Template)]
@@ -465,8 +543,26 @@ struct AdminMediaTemplate {
     total_size_formatted: String,
 }
 
+#[derive(Template)]
+#[template(path = "admin/mcp.html")]
+struct AdminMcpTemplate {
+    current_user: Option<User>,
+    mcp_token: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "profile/mcp.html")]
+struct ProfileMcpTemplate {
+    current_user: Option<User>,
+    mcp_token: Option<String>,
+}
+
 fn render_markdown(content: &str) -> String {
-    let parser = Parser::new(content);
+    let mut options = pulldown_cmark::Options::empty();
+    options.insert(pulldown_cmark::Options::ENABLE_TABLES);
+    options.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
+    options.insert(pulldown_cmark::Options::ENABLE_TASKLISTS);
+    let parser = Parser::new_ext(content, options);
     let mut html_output = String::new();
     html::push_html(&mut html_output, parser);
     html_output
@@ -474,7 +570,7 @@ fn render_markdown(content: &str) -> String {
 
 fn get_current_user(jar: &CookieJar, state: &AppState) -> Option<User> {
     let token = jar.get("session_token")?.value();
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let result = db.query_row(
         "SELECT user_id FROM sessions WHERE token = ?",
         [token],
@@ -483,7 +579,7 @@ fn get_current_user(jar: &CookieJar, state: &AppState) -> Option<User> {
 
     if let Ok(user_id) = result {
         let user_result = db.query_row(
-            "SELECT id, username, display_name, role, feishu_open_id, avatar_url FROM users WHERE id = ?",
+            "SELECT id, username, display_name, role, feishu_open_id, avatar_url, en_name FROM users WHERE id = ?",
             [user_id],
             |row| {
                 Ok(User {
@@ -493,6 +589,7 @@ fn get_current_user(jar: &CookieJar, state: &AppState) -> Option<User> {
                     role: row.get(3)?,
                     feishu_open_id: row.get(4)?,
                     avatar_url: row.get(5).unwrap_or_default(),
+                    en_name: row.get(6).unwrap_or_default(),
                 })
             },
         );
@@ -505,6 +602,52 @@ fn get_current_user(jar: &CookieJar, state: &AppState) -> Option<User> {
     }
 }
 
+fn create_session(db: &Connection, user_id: i64) -> Result<(String, String), String> {
+    let session_token = Uuid::new_v4().to_string();
+    let csrf_token = Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO sessions (token, user_id, csrf_token) VALUES (?1, ?2, ?3)",
+        (&session_token, user_id, &csrf_token),
+    )
+    .map_err(|error| format!("Failed to create session: {}", error))?;
+    Ok((session_token, csrf_token))
+}
+
+fn current_session_token(jar: &CookieJar) -> Option<String> {
+    jar.get("session_token").map(|cookie| cookie.value().to_string())
+}
+
+fn get_or_create_csrf_token(db: &Connection, jar: &CookieJar) -> Option<String> {
+    let session_token = current_session_token(jar)?;
+    let stored = db
+        .query_row(
+            "SELECT csrf_token FROM sessions WHERE token = ?1",
+            [&session_token],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty());
+
+    if let Some(token) = stored {
+        return Some(token);
+    }
+
+    let token = Uuid::new_v4().to_string();
+    db.execute(
+        "UPDATE sessions SET csrf_token = ?1 WHERE token = ?2",
+        (&token, &session_token),
+    )
+    .ok()?;
+    Some(token)
+}
+
+fn verify_csrf(db: &Connection, jar: &CookieJar, submitted: &str) -> bool {
+    get_or_create_csrf_token(db, jar)
+        .map(|expected| expected == submitted)
+        .unwrap_or(false)
+}
+
 async fn list(
     jar: CookieJar,
     Query(query): Query<CategoryQuery>,
@@ -514,11 +657,103 @@ async fn list(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let current_user = current_user.unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let categories = get_all_categories(&db);
+    let projects = get_all_projects(&db);
     let selected_category = query.category.clone();
+    let selected_author = query.author.clone();
+    let selected_project = query.project.clone();
+    let my_articles = selected_author.as_deref() == Some("me");
 
-    let articles: Vec<Article> = if let Some(ref cat_name) = selected_category {
+    // Get all authors
+    let mut author_stmt = db.prepare("SELECT DISTINCT author FROM articles WHERE author IS NOT NULL ORDER BY author").unwrap();
+    let authors: Vec<String> = author_stmt.query_map([], |row| row.get(0)).unwrap().filter_map(|r| r.ok()).collect();
+
+    let articles: Vec<Article> = if my_articles {
+        // Filter by current user
+        let mut stmt = db.prepare(
+            "SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles WHERE author = ? ORDER BY updated_at DESC"
+        ).unwrap();
+        stmt.query_map([&current_user.display_name], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .map(|(id, title, content, author, feishu_open_id, created_at, updated_at)| {
+            let (cats, tags) = get_article_categories(&db, id);
+            let summary = generate_summary(&content, 100);
+            let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
+            let images = extract_images_from_content(&content);
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
+        })
+        .collect()
+    } else if let Some(ref author_name) = selected_author {
+        // Filter by specific author
+        let mut stmt = db.prepare(
+            "SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles WHERE author = ? ORDER BY updated_at DESC"
+        ).unwrap();
+        stmt.query_map([author_name.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .map(|(id, title, content, author, feishu_open_id, created_at, updated_at)| {
+            let (cats, tags) = get_article_categories(&db, id);
+            let summary = generate_summary(&content, 100);
+            let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
+            let images = extract_images_from_content(&content);
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
+        })
+        .collect()
+    } else if let Some(ref project_name) = selected_project {
+        // Filter by project
+        let mut stmt = db.prepare(
+            "SELECT a.id, a.title, a.content, a.author, a.feishu_open_id, a.created_at, a.updated_at
+             FROM articles a
+             JOIN article_projects ap ON a.id = ap.article_id
+             JOIN projects p ON p.id = ap.project_id
+             WHERE p.name = ?
+             ORDER BY a.updated_at DESC"
+        ).unwrap();
+        stmt.query_map([project_name.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .map(|(id, title, content, author, feishu_open_id, created_at, updated_at)| {
+            let (cats, tags) = get_article_categories(&db, id);
+            let summary = generate_summary(&content, 100);
+            let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
+            let images = extract_images_from_content(&content);
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
+        })
+        .collect()
+    } else if let Some(ref cat_name) = selected_category {
         // Filter by category
         let mut stmt = db.prepare(
             "SELECT a.id, a.title, a.content, a.author, a.feishu_open_id, a.created_at, a.updated_at
@@ -546,7 +781,7 @@ async fn list(
             let summary = generate_summary(&content, 100);
             let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
             let images = extract_images_from_content(&content);
-            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images }
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
         })
         .collect()
     } else {
@@ -572,13 +807,13 @@ async fn list(
             let summary = generate_summary(&content, 100);
             let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
             let images = extract_images_from_content(&content);
-            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images }
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
         })
         .collect()
     };
 
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
-    Html(ListTemplate { articles, current_user, categories, selected_category, site_title }.render().unwrap()).into_response()
+    Html(ListTemplate { articles, current_user: Some(current_user), categories, selected_category, authors, selected_author, projects, selected_project, site_title }.render().unwrap()).into_response()
 }
 
 async fn list_by_author(
@@ -591,7 +826,7 @@ async fn list_by_author(
         return Redirect::to("/login").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut stmt = db.prepare(
         "SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles WHERE author = ? ORDER BY updated_at DESC"
     ).unwrap();
@@ -613,12 +848,12 @@ async fn list_by_author(
         let summary = generate_summary(&content, 100);
         let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
         let images = extract_images_from_content(&content);
-        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images }
+        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories: cats, tags, images, projects: get_article_projects(&db, id) }
     })
     .collect();
 
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
-    Html(ListTemplate { articles, current_user, categories: vec![], selected_category: None, site_title }.render().unwrap()).into_response()
+    Html(ListTemplate { articles, current_user, categories: vec![], selected_category: None, authors: vec![], selected_author: None, projects: vec![], selected_project: None, site_title }.render().unwrap()).into_response()
 }
 
 async fn view(
@@ -630,7 +865,7 @@ async fn view(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let article = db
         .query_row(
             "SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles WHERE id = ?",
@@ -662,6 +897,7 @@ async fn view(
         categories,
         tags,
         images: extract_images_from_content(&article.2),
+        projects: get_article_projects(&db, article.0),
     };
     let html_content = render_markdown(&article.content);
     let can_edit = if let Some(ref user) = current_user {
@@ -681,10 +917,17 @@ async fn new(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
     let all_categories = get_all_categories(&db);
-    Html(EditTemplate { article: None, current_user, site_title, all_categories }.render().unwrap()).into_response()
+    let all_projects = get_all_projects(&db);
+    let users: Vec<String> = db.prepare("SELECT display_name FROM users ORDER BY display_name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    Html(EditTemplate { article: None, current_user, site_title, all_categories, all_projects, users }.render().unwrap()).into_response()
 }
 
 async fn create(
@@ -696,7 +939,7 @@ async fn create(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     db.execute(
         "INSERT INTO articles (title, content, author) VALUES (?, ?, ?)",
         (&form.title, &form.content, &form.author),
@@ -735,6 +978,31 @@ async fn create(
         }
     }
 
+    // Handle projects
+    if let Some(projects_str) = form.projects {
+        let projects: Vec<&str> = projects_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        for project_name in projects {
+            // Insert project if not exists
+            db.execute(
+                "INSERT OR IGNORE INTO projects (name) VALUES (?)",
+                [project_name],
+            ).unwrap();
+
+            // Get project ID
+            let project_id: i64 = db.query_row(
+                "SELECT id FROM projects WHERE name = ?",
+                [project_name],
+                |row| row.get(0),
+            ).unwrap();
+
+            // Link article to project
+            db.execute(
+                "INSERT OR IGNORE INTO article_projects (article_id, project_id) VALUES (?, ?)",
+                [article_id, project_id],
+            ).unwrap();
+        }
+    }
+
     Redirect::to("/").into_response()
 }
 
@@ -747,7 +1015,7 @@ async fn edit(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let article = db
         .query_row(
             "SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles WHERE id = ?",
@@ -779,6 +1047,7 @@ async fn edit(
         categories,
         tags,
         images: extract_images_from_content(&article.2),
+        projects: get_article_projects(&db, article.0),
     };
 
     let user = current_user.as_ref().unwrap();
@@ -788,7 +1057,14 @@ async fn edit(
 
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
     let all_categories = get_all_categories(&db);
-    Html(EditTemplate { article: Some(article), current_user, site_title, all_categories }.render().unwrap()).into_response()
+    let all_projects = get_all_projects(&db);
+    let users: Vec<String> = db.prepare("SELECT display_name FROM users ORDER BY display_name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    Html(EditTemplate { article: Some(article), current_user, site_title, all_categories, all_projects, users }.render().unwrap()).into_response()
 }
 
 async fn update(
@@ -801,7 +1077,7 @@ async fn update(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let article_author: String = db.query_row(
         "SELECT author FROM articles WHERE id = ?",
         [id],
@@ -847,6 +1123,34 @@ async fn update(
         }
     }
 
+    // Handle projects - first remove existing
+    db.execute("DELETE FROM article_projects WHERE article_id = ?", [id]).unwrap();
+
+    // Add new projects
+    if let Some(projects_str) = form.projects {
+        let projects: Vec<&str> = projects_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        for project_name in projects {
+            // Insert project if not exists
+            db.execute(
+                "INSERT OR IGNORE INTO projects (name) VALUES (?)",
+                [project_name],
+            ).unwrap();
+
+            // Get project ID
+            let project_id: i64 = db.query_row(
+                "SELECT id FROM projects WHERE name = ?",
+                [project_name],
+                |row| row.get(0),
+            ).unwrap();
+
+            // Link article to project
+            db.execute(
+                "INSERT OR IGNORE INTO article_projects (article_id, project_id) VALUES (?, ?)",
+                [id, project_id],
+            ).unwrap();
+        }
+    }
+
     Redirect::to(&format!("/article/{}", id)).into_response()
 }
 
@@ -859,7 +1163,7 @@ async fn delete(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
     // Check if article exists and get author
     let article_author: Result<String, _> = db.query_row(
@@ -887,6 +1191,135 @@ async fn delete(
     }
 }
 
+async fn upload_media(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+
+    while let Some(field) = multipart.next_field().await.unwrap_or(None) {
+        let file_name = field.file_name().unwrap_or("unknown").to_string();
+        let content_type = field.content_type().unwrap_or("application/octet-stream").to_string();
+        let data = field.bytes().await.unwrap_or_default();
+
+        if data.is_empty() {
+            continue;
+        }
+
+        // Determine media type
+        let media_type = if content_type.starts_with("image/") {
+            "image"
+        } else if content_type.starts_with("video/") {
+            "video"
+        } else if content_type.starts_with("audio/") {
+            "audio"
+        } else {
+            "file"
+        };
+
+        let now = chrono::Utc::now();
+        let year = now.format("%Y").to_string();
+        let month = now.format("%m").to_string();
+
+        // Create directory
+        let dir_path = format!("static/media/{}/{}", year, month);
+        std::fs::create_dir_all(&dir_path).unwrap_or_default();
+
+        // Determine file extension and convert to WebP if image
+        let mut final_name = file_name.clone();
+        let mut final_data = data.to_vec();
+        let mut media_type_final = media_type.to_string();
+
+        if media_type == "image" {
+            // Convert to WebP
+            let webp_name = std::path::Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image")
+                .to_string() + ".webp";
+
+            if let Ok(img) = image::load_from_memory(&data) {
+                let mut buffer = std::io::Cursor::new(Vec::new());
+                if img.write_to(&mut buffer, image::ImageFormat::WebP).is_ok() {
+                    final_name = webp_name;
+                    final_data = buffer.into_inner();
+                    media_type_final = "image".to_string();
+                }
+            }
+        }
+
+        let file_path = format!("{}/{}", year, month);
+        let full_path = format!("{}/{}", dir_path, final_name);
+
+        // Save file
+        if std::fs::write(&full_path, &final_data).is_err() {
+            continue;
+        }
+
+        // Insert into database
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = db.execute(
+            "INSERT INTO media (path, name, size, media_type, uploaded_at) VALUES (?, ?, ?, ?, ?)",
+            (file_path, final_name, final_data.len() as i64, media_type_final, now.to_rfc3339()),
+        );
+    }
+
+    // Return success - redirect back to referer or root
+    Redirect::to(&std::env::var("HTTP_REFERER").unwrap_or_else(|_| "/".to_string())).into_response()
+}
+
+async fn api_list_media(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stmt = db
+        .prepare("SELECT id, name, path, size, media_type, uploaded_at FROM media ORDER BY uploaded_at DESC")
+        .unwrap();
+    let media: Vec<(i64, String, String, i64, String, String)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let result: Vec<serde_json::Value> = media
+        .into_iter()
+        .map(|(id, name, path, size, media_type, uploaded_at)| {
+            let url = format!("/media/{}/{}", path, name);
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "url": url,
+                "path": path,
+                "size": size,
+                "media_type": media_type,
+                "uploaded_at": uploaded_at,
+                "size_formatted": format_size(size),
+            })
+        })
+        .collect();
+
+    Json(result).into_response()
+}
+
 async fn search(
     jar: CookieJar,
     Query(query): Query<SearchQuery>,
@@ -896,7 +1329,7 @@ async fn search(
     if current_user.is_none() {
         return Redirect::to("/login").into_response();
     }
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let pattern = format!("%{}%", query.q);
     let mut stmt = db
         .prepare(
@@ -922,7 +1355,7 @@ async fn search(
             let summary = generate_summary(&content, 100);
             let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
             let images = extract_images_from_content(&content);
-            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images }
+            Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images, projects: get_article_projects(&db, id) }
         })
         .collect();
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
@@ -951,7 +1384,7 @@ async fn login_submit(
     State(state): State<AppState>,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let result = db.query_row(
         "SELECT id, password_hash FROM users WHERE username = ?",
         [&form.username],
@@ -961,11 +1394,7 @@ async fn login_submit(
     match result {
         Ok((user_id, password_hash)) => {
             if verify(&form.password, &password_hash).unwrap_or(false) {
-                let token = Uuid::new_v4().to_string();
-                db.execute(
-                    "INSERT INTO sessions (token, user_id) VALUES (?, ?)",
-                    (&token, user_id),
-                ).unwrap();
+                let (token, _csrf_token) = create_session(&db, user_id).unwrap();
                 let cookie = Cookie::build(("session_token", token))
                     .path("/")
                     .http_only(true)
@@ -992,7 +1421,7 @@ async fn register_submit(
     State(state): State<AppState>,
     Form(form): Form<RegisterForm>,
 ) -> Response {
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
     // Check if username exists
     let exists: bool = db.query_row(
@@ -1015,11 +1444,7 @@ async fn register_submit(
     ).unwrap();
 
     let user_id = db.last_insert_rowid();
-    let token = Uuid::new_v4().to_string();
-    db.execute(
-        "INSERT INTO sessions (token, user_id) VALUES (?, ?)",
-        (&token, user_id),
-    ).unwrap();
+    let (token, _csrf_token) = create_session(&db, user_id).unwrap();
 
     let cookie = Cookie::build(("session_token", token))
         .path("/")
@@ -1035,7 +1460,7 @@ async fn logout(
 ) -> impl IntoResponse {
     if let Some(cookie) = jar.get("session_token") {
         let token = cookie.value();
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let _ = db.execute("DELETE FROM sessions WHERE token = ?", [token]);
     }
     let cookie = Cookie::build(("session_token", ""))
@@ -1146,7 +1571,10 @@ async fn feishu_callback(
 
     let user_info_resp = match user_info_resp {
         Ok(resp) => resp,
-        Err(_) => return Redirect::to("/login?error=feishu_user_info_failed").into_response(),
+        Err(e) => {
+            println!("Feishu user_info request error: {}", e);
+            return Redirect::to("/login?error=feishu_user_info_failed").into_response();
+        }
     };
 
     let user_info: FeishuUserInfo = match user_info_resp.json().await {
@@ -1160,7 +1588,7 @@ async fn feishu_callback(
     };
 
     // 4. 创建或更新本地用户
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
     // 检查是否已存在该飞书用户
     let existing_user: Option<i64> = db.query_row(
@@ -1172,8 +1600,8 @@ async fn feishu_callback(
     let user_id = if let Some(id) = existing_user {
         // 更新现有用户
         db.execute(
-            "UPDATE users SET display_name = ? WHERE id = ?",
-            (&feishu_user.name, id),
+            "UPDATE users SET display_name = ?, avatar_url = ? WHERE id = ?",
+            (&feishu_user.name, &feishu_user.avatar_url, id),
         ).unwrap();
         id
     } else {
@@ -1182,19 +1610,15 @@ async fn feishu_callback(
         let password_hash = hash(&Uuid::new_v4().to_string(), DEFAULT_COST).unwrap();
 
         db.execute(
-            "INSERT INTO users (username, password_hash, display_name, role, feishu_open_id) VALUES (?, ?, ?, 'user', ?)",
-            (&username, &password_hash, &feishu_user.name, &feishu_user.open_id),
+            "INSERT INTO users (username, password_hash, display_name, role, feishu_open_id, avatar_url) VALUES (?, ?, ?, 'user', ?, ?)",
+            (&username, &password_hash, &feishu_user.name, &feishu_user.open_id, &feishu_user.avatar_url),
         ).unwrap();
 
         db.last_insert_rowid()
     };
 
     // 5. 创建 session
-    let token = Uuid::new_v4().to_string();
-    db.execute(
-        "INSERT INTO sessions (token, user_id) VALUES (?, ?)",
-        (&token, user_id),
-    ).unwrap();
+    let (token, _csrf_token) = create_session(&db, user_id).unwrap();
 
     let cookie = Cookie::build(("session_token", token))
         .path("/")
@@ -1213,9 +1637,9 @@ async fn admin_panel(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut stmt = db.prepare("SELECT id, username, display_name, role, feishu_open_id, avatar_url FROM users ORDER BY id").unwrap();
+    let mut stmt = db.prepare("SELECT id, username, display_name, role, feishu_open_id, avatar_url, en_name FROM users ORDER BY id").unwrap();
     let users = stmt.query_map([], |row| {
         Ok(User {
             id: row.get(0)?,
@@ -1224,6 +1648,7 @@ async fn admin_panel(
             role: row.get(3)?,
             feishu_open_id: row.get(4)?,
             avatar_url: row.get(5)?,
+            en_name: row.get(6)?,
         })
     }).unwrap().filter_map(|r| r.ok()).collect();
 
@@ -1244,7 +1669,7 @@ async fn admin_panel(
         let summary = generate_summary(&content, 100);
         let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
         let images = extract_images_from_content(&content);
-        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images }
+        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images, projects: get_article_projects(&db, id) }
     }).collect();
 
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
@@ -1261,7 +1686,7 @@ async fn admin_promote_user(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.execute("UPDATE users SET role = 'admin' WHERE id = ?", [user_id]);
     Redirect::to("/admin").into_response()
 }
@@ -1281,7 +1706,7 @@ async fn admin_demote_user(
         return Redirect::to("/admin").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.execute("UPDATE users SET role = 'user' WHERE id = ?", [user_id]);
     Redirect::to("/admin").into_response()
 }
@@ -1301,7 +1726,7 @@ async fn admin_delete_user(
         return Redirect::to("/admin").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.execute("DELETE FROM sessions WHERE user_id = ?", [user_id]);
     let _ = db.execute("DELETE FROM users WHERE id = ?", [user_id]);
     Redirect::to("/admin").into_response()
@@ -1317,7 +1742,7 @@ async fn admin_dashboard(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let user_count: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0)).unwrap_or(0);
     let article_count: i64 = db.query_row("SELECT COUNT(*) FROM articles", [], |row| row.get(0)).unwrap_or(0);
     let category_count: i64 = db.query_row("SELECT COUNT(*) FROM categories", [], |row| row.get(0)).unwrap_or(0);
@@ -1341,8 +1766,8 @@ async fn admin_users_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT id, username, display_name, role, feishu_open_id, avatar_url FROM users ORDER BY id").unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stmt = db.prepare("SELECT id, username, display_name, role, feishu_open_id, avatar_url, en_name FROM users ORDER BY id").unwrap();
     let users = stmt.query_map([], |row| {
         Ok(User {
             id: row.get(0)?,
@@ -1351,6 +1776,7 @@ async fn admin_users_page(
             role: row.get(3)?,
             feishu_open_id: row.get(4)?,
             avatar_url: row.get(5)?,
+            en_name: row.get(6)?,
         })
     }).unwrap().filter_map(|r| r.ok()).collect();
 
@@ -1397,43 +1823,93 @@ async fn admin_sync_feishu_users(
         None => return Redirect::to("/admin/users?error=feishu_no_token").into_response(),
     };
 
-    // 2. Get all departments
-    let depts_resp = client
-        .get("https://open.feishu.cn/open-apis/contact/v3/departments/0/children")
-        .header("Authorization", format!("Bearer {}", tenant_access_token))
-        .query(&[("page_size", "50")])
-        .send()
-        .await;
+    // 2. Get all departments recursively
+    let mut all_dept_ids: Vec<String> = Vec::new();
+    let mut dept_queue: Vec<String> = vec!["0".to_string()]; // Start with root department
 
-    let depts_resp = match depts_resp {
-        Ok(resp) => resp,
-        Err(_) => return Redirect::to("/admin/users?error=feishu_depts_failed").into_response(),
-    };
+    while let Some(dept_id) = dept_queue.pop() {
+        let mut page_token: Option<String> = None;
 
-    let depts_data: serde_json::Value = match depts_resp.json().await {
-        Ok(data) => data,
-        Err(_) => return Redirect::to("/admin/users?error=feishu_depts_parse_failed").into_response(),
-    };
+        loop {
+            let mut query_params = vec![
+                ("page_size", "50".to_string()),
+                ("department_id_type", "open_department_id".to_string()),
+            ];
 
-    let mut feishu_users: Vec<(String, String, Option<String>)> = Vec::new(); // (name, open_id, avatar_url)
+            if let Some(ref token) = page_token {
+                query_params.push(("page_token", token.clone()));
+            }
 
-    // 3. Get users from each department
-    if let Some(items) = depts_data["data"]["items"].as_array() {
-        for dept in items {
-            let dept_id = match dept["open_department_id"].as_str() {
-                Some(id) => id,
-                None => continue,
+            // Correct API endpoint: department_id in URL path
+            let api_url = format!("https://open.feishu.cn/open-apis/contact/v3/departments/{}/children", dept_id);
+            let depts_resp = client
+                .get(&api_url)
+                .header("Authorization", format!("Bearer {}", tenant_access_token))
+                .query(&query_params)
+                .send()
+                .await;
+
+            let depts_resp = match depts_resp {
+                Ok(resp) => resp,
+                Err(e) => {
+                    println!("Failed to get departments: {:?}", e);
+                    break;
+                }
             };
+
+            let depts_text = depts_resp.text().await.unwrap_or_default();
+            println!("Departments API response for {}: {}", dept_id, depts_text);
+
+            let depts_data: serde_json::Value = match serde_json::from_str(&depts_text) {
+                Ok(data) => data,
+                Err(e) => {
+                    println!("Failed to parse departments response: {:?}", e);
+                    break;
+                }
+            };
+
+            if let Some(items) = depts_data["data"]["items"].as_array() {
+                for dept in items {
+                    if let Some(open_dept_id) = dept["open_department_id"].as_str() {
+                        all_dept_ids.push(open_dept_id.to_string());
+                        dept_queue.push(open_dept_id.to_string());
+                    }
+                }
+            }
+
+            // Check if there are more pages
+            page_token = depts_data["data"]["page_token"].as_str().map(|s| s.to_string());
+            if page_token.is_none() || depts_data["data"]["has_more"].as_bool() != Some(true) {
+                break;
+            }
+        }
+    }
+
+    println!("Found {} departments", all_dept_ids.len());
+
+    // 3. Get users from all departments
+    let mut feishu_users: Vec<(String, String, Option<String>, Option<String>)> = Vec::new(); // (name, open_id, avatar_url, en_name)
+    let mut seen_open_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for dept_id in &all_dept_ids {
+        let mut page_token: Option<String> = None;
+
+        loop {
+            let mut query_params = vec![
+                ("department_id", dept_id.clone()),
+                ("page_size", "50".to_string()),
+                ("user_id_type", "open_id".to_string()),
+                ("department_id_type", "open_department_id".to_string()),
+            ];
+
+            if let Some(ref token) = page_token {
+                query_params.push(("page_token", token.clone()));
+            }
 
             let users_resp = client
                 .get("https://open.feishu.cn/open-apis/contact/v3/users/find_by_department")
                 .header("Authorization", format!("Bearer {}", tenant_access_token))
-                .query(&[
-                    ("department_id", dept_id),
-                    ("page_size", "50"),
-                    ("user_id_type", "open_id"),
-                    ("department_id_type", "open_department_id"),
-                ])
+                .query(&query_params)
                 .send()
                 .await;
 
@@ -1445,43 +1921,74 @@ async fn admin_sync_feishu_users(
                                 user["name"].as_str(),
                                 user["open_id"].as_str(),
                             ) {
+                                // Avoid duplicates
+                                if seen_open_ids.contains(open_id) {
+                                    continue;
+                                }
+                                seen_open_ids.insert(open_id.to_string());
+
                                 let avatar_url = user["avatar"]["avatar_origin"].as_str().map(|s| s.to_string());
-                                feishu_users.push((name.to_string(), open_id.to_string(), avatar_url));
+                                let en_name = user["en_name"].as_str().map(|s| s.to_string());
+                                feishu_users.push((name.to_string(), open_id.to_string(), avatar_url, en_name));
                             }
                         }
                     }
+
+                    // Check if there are more pages
+                    page_token = users_data["data"]["page_token"].as_str().map(|s| s.to_string());
+                    if page_token.is_none() || users_data["data"]["has_more"].as_bool() != Some(true) {
+                        break;
+                    }
+                } else {
+                    break;
                 }
+            } else {
+                break;
             }
         }
     }
 
-    // 4. Update local users with feishu_open_id and avatar_url
-    let db = state.db.lock().unwrap();
+    println!("Found {} unique Feishu users", feishu_users.len());
+
+    // 4. Update/Create local users
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut updated_count = 0;
+    let mut created_count = 0;
 
-    for (name, open_id, avatar_url) in &feishu_users {
-        let result = db.execute(
-            "UPDATE users SET feishu_open_id = ?, avatar_url = ? WHERE display_name = ? AND feishu_open_id IS NULL",
-            (open_id, avatar_url, name),
-        );
-        if let Ok(count) = result {
-            updated_count += count;
+    for (name, open_id, avatar_url, en_name) in &feishu_users {
+        // Check if user exists
+        let existing_user: Option<i64> = db.query_row(
+            "SELECT id FROM users WHERE feishu_open_id = ?",
+            [open_id],
+            |row| row.get(0),
+        ).ok();
+
+        if let Some(user_id) = existing_user {
+            // Update existing user
+            let result = db.execute(
+                "UPDATE users SET avatar_url = ?, display_name = ?, en_name = ? WHERE id = ?",
+                (avatar_url, name, en_name, user_id),
+            );
+            if let Ok(count) = result {
+                updated_count += count;
+            }
+        } else {
+            // Create new user
+            let username = format!("feishu_{}", &open_id[..8.min(open_id.len())]);
+            let password_hash = bcrypt::hash(&Uuid::new_v4().to_string(), bcrypt::DEFAULT_COST).unwrap();
+
+            let result = db.execute(
+                "INSERT INTO users (username, password_hash, display_name, role, feishu_open_id, avatar_url, en_name) VALUES (?, ?, ?, 'user', ?, ?, ?)",
+                (&username, &password_hash, name, open_id, avatar_url, en_name),
+            );
+            if let Ok(count) = result {
+                created_count += count;
+            }
         }
     }
 
-    // 5. Update avatar_url for users who already have feishu_open_id
-    for (name, open_id, avatar_url) in &feishu_users {
-        let result = db.execute(
-            "UPDATE users SET avatar_url = ? WHERE feishu_open_id = ? AND avatar_url IS NULL",
-            (avatar_url, open_id),
-        );
-        if let Ok(count) = result {
-            updated_count += count;
-        }
-    }
-
-    println!("Synced {} Feishu users, updated {} local users", feishu_users.len(), updated_count);
-    Redirect::to("/admin/users?sync_success=true").into_response()
+    println!("Synced {} Feishu users: {} updated, {} created", feishu_users.len(), updated_count, created_count);
+    Redirect::to(&format!("/admin/users?sync_success=true&updated={}&created={}", updated_count, created_count)).into_response()
 }
 
 async fn admin_roles_page(
@@ -1493,7 +2000,7 @@ async fn admin_roles_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let roles = get_all_roles(&db);
 
     Html(AdminRolesTemplate { current_user, roles }.render().unwrap()).into_response()
@@ -1508,7 +2015,7 @@ async fn admin_articles_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut stmt = db.prepare("SELECT id, title, content, author, feishu_open_id, created_at, updated_at FROM articles ORDER BY updated_at DESC").unwrap();
     let articles: Vec<Article> = stmt.query_map([], |row| {
         Ok((
@@ -1526,7 +2033,7 @@ async fn admin_articles_page(
         let summary = generate_summary(&content, 100);
         let author_avatar_url = get_author_avatar(&db, feishu_open_id.as_deref(), &author);
         let images = extract_images_from_content(&content);
-        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images }
+        Article { id, title, content, summary, author, author_avatar_url, created_at, updated_at, categories, tags, images, projects: get_article_projects(&db, id) }
     }).collect();
 
     Html(AdminArticlesTemplate { current_user, articles }.render().unwrap()).into_response()
@@ -1541,7 +2048,7 @@ async fn admin_categories_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let categories = get_all_categories(&db);
 
     Html(AdminCategoriesTemplate { current_user, categories }.render().unwrap()).into_response()
@@ -1556,7 +2063,7 @@ async fn admin_media_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
     // Get all media files
     let mut stmt = db.prepare("SELECT id, name, path, size, media_type, uploaded_at FROM media ORDER BY uploaded_at DESC").unwrap();
@@ -1624,6 +2131,7 @@ async fn admin_media_page(
                 uploaded_at: uploaded_at.clone(),
                 size_formatted: format_size(*size),
                 thumbnails: Vec::new(),
+                referenced_by: Vec::new(),
             });
         }
     }
@@ -1632,6 +2140,46 @@ async fn admin_media_page(
     for original in &mut originals {
         if let Some(thumbnails) = thumbnails_map.get(&original.name) {
             original.thumbnails = thumbnails.clone();
+        }
+    }
+
+    // Scan articles for media references
+    let mut refs_map: std::collections::HashMap<String, Vec<(i64, String)>> = std::collections::HashMap::new();
+    let mut article_stmt = db.prepare("SELECT id, title, content FROM articles WHERE content IS NOT NULL").unwrap();
+    let article_refs: Vec<(i64, String, String)> = article_stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    }).unwrap().filter_map(|r| r.ok()).collect();
+
+    for (article_id, title, content) in &article_refs {
+        // Find all /media/ references in content
+        let re = regex::Regex::new(r#"/media/([^\s\)"]+)"#).unwrap();
+        for cap in re.captures_iter(content) {
+            let media_path = cap[1].to_string();
+            refs_map.entry(media_path)
+                .or_insert_with(Vec::new)
+                .push((*article_id, title.clone()));
+        }
+    }
+
+    // Attach references to media files
+    for original in &mut originals {
+        let media_url = format!("{}/{}", original.path, original.name);
+        if let Some(refs) = refs_map.get(&media_url) {
+            original.referenced_by = refs.clone();
+        } else {
+            original.referenced_by = Vec::new();
+        }
+        // Also check thumbnails for references
+        for thumb in &mut original.thumbnails {
+            let thumb_url = format!("{}/{}", thumb.path, thumb.name);
+            if let Some(refs) = refs_map.get(&thumb_url) {
+                // Merge with original's references
+                for r in refs {
+                    if !original.referenced_by.contains(r) {
+                        original.referenced_by.push(r.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -1662,7 +2210,7 @@ async fn admin_delete_media(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
 
     // Get media file info
     if let Ok((path, name)) = db.query_row(
@@ -1670,48 +2218,52 @@ async fn admin_delete_media(
         [media_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ) {
-        // Get all thumbnails for this original file
-        let thumbnail_pattern = format!("{}%", name.replace(&['.', 'w', 'e', 'b', 'p'][..], "-"));
-        // Actually, let's find thumbnails by checking files that match the pattern
-        // Thumbnail format: original_name-WIDTHxHEIGHT.ext
-        let base_name = name.trim_end_matches(".webp").trim_end_matches(".jpg").trim_end_matches(".png").trim_end_matches(".gif");
+        // Extract base name without extension
+        let base_name = name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&name);
 
+        // Find all thumbnails for this original file
+        // Thumbnail format: base_name-WIDTHxHEIGHT.ext
         let mut stmt = db.prepare(
-            "SELECT id, path FROM media WHERE name LIKE ? AND id != ?"
+            "SELECT id, name, path FROM media WHERE name LIKE ? AND path = ? AND id != ?"
         ).unwrap();
 
-        let thumb_pattern = format!("{}%", base_name);
-        let thumbnails: Vec<(i64, String)> = stmt.query_map([&thumb_pattern, &media_id.to_string()], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        }).unwrap().filter_map(|r| r.ok()).collect();
+        let thumb_pattern = format!("{}-%", base_name);
+        let thumbnails: Vec<(i64, String, String)> = stmt.query_map(
+            [&thumb_pattern, &path, &media_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        ).unwrap().filter_map(|r| r.ok()).collect();
 
         // Filter actual thumbnails (contains -WIDTHxHEIGHT pattern)
-        let actual_thumbnails: Vec<(i64, String)> = thumbnails.into_iter()
-            .filter(|(_, thumb_name)| {
-                let is_thumb = thumb_name.contains('-') &&
-                    thumb_name.split('-').last()
-                        .map(|s| s.contains('x') && s.contains('.'))
-                        .unwrap_or(false);
-                is_thumb
+        let actual_thumbnails: Vec<(i64, String, String)> = thumbnails.into_iter()
+            .filter(|(_, thumb_name, _)| {
+                // Check if filename matches pattern: base_name-WIDTHxHEIGHT.ext
+                if let Some(ext_start) = thumb_name.rfind('.') {
+                    let before_ext = &thumb_name[..ext_start];
+                    if let Some(dash_pos) = before_ext.rfind('-') {
+                        let size_part = &before_ext[dash_pos + 1..];
+                        // Check if it's WIDTHxHEIGHT format
+                        size_part.contains('x') &&
+                        size_part.split('x').count() == 2 &&
+                        size_part.split('x').all(|s| s.parse::<u32>().is_ok())
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             })
             .collect();
 
-        // Delete thumbnail physical files
-        for (_, thumb_path) in &actual_thumbnails {
-            let file_path = format!("static/media/{}", thumb_path);
+        // Delete thumbnail physical files and database records
+        for (thumb_id, thumb_name, thumb_path) in &actual_thumbnails {
+            let file_path = format!("static/media/{}/{}", thumb_path, thumb_name);
             let _ = std::fs::remove_file(&file_path);
-        }
-
-        // Delete thumbnail database records
-        for (thumb_id, _) in &actual_thumbnails {
             let _ = db.execute("DELETE FROM media WHERE id = ?", [thumb_id]);
         }
 
-        // Delete original file
-        let file_path = format!("static/media/{}", path);
+        // Delete original file physical file and database record
+        let file_path = format!("static/media/{}/{}", path, name);
         let _ = std::fs::remove_file(&file_path);
-
-        // Delete original database record
         let _ = db.execute("DELETE FROM media WHERE id = ?", [media_id]);
     }
 
@@ -1789,7 +2341,7 @@ async fn admin_upload_media(
         }
 
         // Insert into database
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let _ = db.execute(
             "INSERT INTO media (path, name, size, media_type, uploaded_at) VALUES (?, ?, ?, ?, ?)",
             (file_path, final_name, final_data.len() as i64, media_type_final, now.to_rfc3339()),
@@ -1804,11 +2356,23 @@ async fn admin_upload_media(
 struct AdminSettingsTemplate {
     current_user: Option<User>,
     site_title: String,
+    ai_api_url: String,
+    ai_api_key: String,
+    ai_model: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct SettingsForm {
     site_title: String,
+    ai_api_url: Option<String>,
+    ai_api_key: Option<String>,
+    ai_model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BeautifyForm {
+    content: String,
+    prompt: Option<String>,
 }
 
 async fn admin_settings_page(
@@ -1820,10 +2384,13 @@ async fn admin_settings_page(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
+    let ai_api_url = get_setting(&db, "ai_api_url").unwrap_or_default();
+    let ai_api_key = get_setting(&db, "ai_api_key").unwrap_or_default();
+    let ai_model = get_setting(&db, "ai_model").unwrap_or_else(|| "qwen3.7-plus".to_string());
 
-    Html(AdminSettingsTemplate { current_user, site_title }.render().unwrap()).into_response()
+    Html(AdminSettingsTemplate { current_user, site_title, ai_api_url, ai_api_key, ai_model }.render().unwrap()).into_response()
 }
 
 async fn admin_update_settings(
@@ -1836,9 +2403,594 @@ async fn admin_update_settings(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = set_setting(&db, "site_title", &form.site_title);
+    if let Some(ref url) = form.ai_api_url {
+        let _ = set_setting(&db, "ai_api_url", url);
+    }
+    if let Some(ref key) = form.ai_api_key {
+        let _ = set_setting(&db, "ai_api_key", key);
+    }
+    if let Some(ref model) = form.ai_model {
+        let _ = set_setting(&db, "ai_model", model);
+    }
     Redirect::to("/admin/settings").into_response()
+}
+
+// --- MCP Token Management ---
+
+async fn admin_mcp_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+
+    let user = current_user.unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mcp_token: Option<String> = db.query_row(
+        "SELECT mcp_token FROM users WHERE id = ?",
+        [user.id],
+        |row| row.get(0),
+    ).ok().flatten();
+
+    Html(AdminMcpTemplate { current_user: Some(user), mcp_token }.render().unwrap()).into_response()
+}
+
+// User-facing MCP page (same as admin, but accessible to all users)
+async fn user_mcp_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+
+    let user = current_user.unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mcp_token: Option<String> = db.query_row(
+        "SELECT mcp_token FROM users WHERE id = ?",
+        [user.id],
+        |row| row.get(0),
+    ).ok().flatten();
+
+    Html(ProfileMcpTemplate { current_user: Some(user), mcp_token }.render().unwrap()).into_response()
+}
+
+// User-facing MCP generate (same as admin)
+async fn user_mcp_generate(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    admin_mcp_generate(jar, State(state)).await
+}
+
+// User-facing MCP regenerate (same as admin)
+async fn user_mcp_regenerate(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    admin_mcp_regenerate(jar, State(state)).await
+}
+
+async fn admin_mcp_generate(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+
+    let user = current_user.unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let token = Uuid::new_v4().to_string();
+    let _ = db.execute("UPDATE users SET mcp_token = ? WHERE id = ?", (&token, user.id));
+
+    Redirect::to("/admin/mcp").into_response()
+}
+
+async fn admin_mcp_regenerate(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    // Same as generate - creates a new token
+    admin_mcp_generate(jar, State(state)).await
+}
+
+// --- MCP HTTP Endpoint (Bearer Token Auth) ---
+
+fn get_user_by_mcp_token(db: &Connection, token: &str) -> Option<User> {
+    db.query_row(
+        "SELECT id, username, display_name, role, feishu_open_id, avatar_url, en_name FROM users WHERE mcp_token = ?",
+        [token],
+        |row| {
+            Ok(User {
+                id: row.get(0)?,
+                username: row.get(1)?,
+                display_name: row.get(2)?,
+                role: row.get::<_, Option<String>>(3)?.unwrap_or_else(|| "user".to_string()),
+                feishu_open_id: row.get(4)?,
+                avatar_url: row.get(5)?,
+                en_name: row.get(6)?,
+            })
+        },
+    ).ok()
+}
+
+fn mcp_article_to_json(db: &Connection, id: i64, title: &str, content: &str, author: &str, created_at: &str, updated_at: &str) -> serde_json::Value {
+    let (categories, tags) = get_article_categories(db, id);
+    let images = extract_images_from_content(content);
+    serde_json::json!({
+        "id": id,
+        "title": title,
+        "content": content,
+        "author": author,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "categories": categories,
+        "tags": tags,
+        "images": images,
+    })
+}
+
+fn handle_mcp_tool(db: &Connection, user: &User, name: &str, arguments: Option<serde_json::Value>) -> serde_json::Value {
+    let args = arguments.unwrap_or(serde_json::json!({}));
+    let is_admin = user.role == "admin";
+
+    match name {
+        "list_articles" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let mut stmt = db.prepare(
+                "SELECT id, title, content, author, created_at, updated_at FROM articles ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+            ).unwrap();
+
+            let articles: Vec<serde_json::Value> = stmt.query_map(rusqlite::params![limit as i64, offset as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            }).unwrap().filter_map(|r| r.ok()).map(|(id, title, content, author, created_at, updated_at)| {
+                mcp_article_to_json(db, id, &title, &content, &author, &created_at, &updated_at)
+            }).collect();
+
+            serde_json::json!({ "articles": articles, "count": articles.len() })
+        }
+
+        "get_article" => {
+            let id = match args.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => id as i64,
+                None => return serde_json::json!({ "error": "Missing required parameter: id" }),
+            };
+
+            match db.query_row(
+                "SELECT id, title, content, author, created_at, updated_at FROM articles WHERE id = ?",
+                [id],
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                )),
+            ) {
+                Ok((id, title, content, author, created_at, updated_at)) => {
+                    mcp_article_to_json(db, id, &title, &content, &author, &created_at, &updated_at)
+                }
+                Err(_) => serde_json::json!({ "error": format!("Article {} not found", id) }),
+            }
+        }
+
+        "create_article" => {
+            let title = match args.get("title").and_then(|v| v.as_str()) {
+                Some(t) => t.to_string(),
+                None => return serde_json::json!({ "error": "Missing required parameter: title" }),
+            };
+            let content = match args.get("content").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return serde_json::json!({ "error": "Missing required parameter: content" }),
+            };
+            let author = user.display_name.clone();
+            let categories_str = args.get("categories").and_then(|v| v.as_str()).unwrap_or("");
+
+            db.execute(
+                "INSERT INTO articles (title, content, author) VALUES (?, ?, ?)",
+                (&title, &content, &author),
+            ).unwrap();
+
+            let article_id = db.last_insert_rowid();
+
+            if !categories_str.is_empty() {
+                for cat_name in categories_str.split(',') {
+                    let cat_name = cat_name.trim();
+                    if cat_name.is_empty() { continue; }
+
+                    let cat_id: i64 = match db.query_row("SELECT id FROM categories WHERE name = ?", [cat_name], |row| row.get(0)) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            db.execute("INSERT INTO categories (name) VALUES (?)", [cat_name]).unwrap();
+                            db.last_insert_rowid()
+                        }
+                    };
+                    let _ = db.execute("INSERT OR IGNORE INTO article_categories (article_id, category_id) VALUES (?, ?)", (article_id, cat_id));
+                }
+            }
+
+            match db.query_row(
+                "SELECT id, title, content, author, created_at, updated_at FROM articles WHERE id = ?",
+                [article_id],
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                )),
+            ) {
+                Ok((id, title, content, author, created_at, updated_at)) => {
+                    serde_json::json!({ "success": true, "article": mcp_article_to_json(db, id, &title, &content, &author, &created_at, &updated_at) })
+                }
+                Err(_) => serde_json::json!({ "success": true, "message": "Article created", "id": article_id }),
+            }
+        }
+
+        "update_article" => {
+            let id = match args.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => id as i64,
+                None => return serde_json::json!({ "error": "Missing required parameter: id" }),
+            };
+
+            // Check permission: admin can edit any, user can only edit their own
+            let existing: Result<(String, String, String), _> = db.query_row(
+                "SELECT title, content, author FROM articles WHERE id = ?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            );
+
+            match existing {
+                Ok((old_title, old_content, old_author)) => {
+                    if !is_admin && old_author != user.display_name {
+                        return serde_json::json!({ "error": "Permission denied: you can only edit your own articles" });
+                    }
+
+                    let title = args.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or(old_title);
+                    let content = args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or(old_content);
+                    let author = args.get("author").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or(old_author);
+                    let categories_str = args.get("categories").and_then(|v| v.as_str());
+
+                    db.execute(
+                        "UPDATE articles SET title = ?, content = ?, author = ? WHERE id = ?",
+                        (&title, &content, &author, id),
+                    ).unwrap();
+
+                    if let Some(cats) = categories_str {
+                        let _ = db.execute("DELETE FROM article_categories WHERE article_id = ?", [id]);
+                        for cat_name in cats.split(',') {
+                            let cat_name = cat_name.trim();
+                            if cat_name.is_empty() { continue; }
+                            let cat_id: i64 = match db.query_row("SELECT id FROM categories WHERE name = ?", [cat_name], |row| row.get(0)) {
+                                Ok(id) => id,
+                                Err(_) => {
+                                    db.execute("INSERT INTO categories (name) VALUES (?)", [cat_name]).unwrap();
+                                    db.last_insert_rowid()
+                                }
+                            };
+                            let _ = db.execute("INSERT OR IGNORE INTO article_categories (article_id, category_id) VALUES (?, ?)", (id, cat_id));
+                        }
+                    }
+
+                    match db.query_row(
+                        "SELECT id, title, content, author, created_at, updated_at FROM articles WHERE id = ?",
+                        [id],
+                        |row| Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        )),
+                    ) {
+                        Ok((id, title, content, author, created_at, updated_at)) => {
+                            serde_json::json!({ "success": true, "article": mcp_article_to_json(db, id, &title, &content, &author, &created_at, &updated_at) })
+                        }
+                        Err(_) => serde_json::json!({ "success": true, "message": "Article updated" }),
+                    }
+                }
+                Err(_) => serde_json::json!({ "error": format!("Article {} not found", id) }),
+            }
+        }
+
+        "delete_article" => {
+            let id = match args.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => id as i64,
+                None => return serde_json::json!({ "error": "Missing required parameter: id" }),
+            };
+
+            // Check permission
+            let article_author: Result<String, _> = db.query_row(
+                "SELECT author FROM articles WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            );
+
+            match article_author {
+                Ok(author) => {
+                    if !is_admin && author != user.display_name {
+                        return serde_json::json!({ "error": "Permission denied: you can only delete your own articles" });
+                    }
+
+                    let _ = db.execute("DELETE FROM article_categories WHERE article_id = ?", [id]);
+                    let _ = db.execute("DELETE FROM article_tags WHERE article_id = ?", [id]);
+                    let changes = db.execute("DELETE FROM articles WHERE id = ?", [id]).unwrap();
+                    if changes > 0 {
+                        serde_json::json!({ "success": true, "message": format!("Article {} deleted", id) })
+                    } else {
+                        serde_json::json!({ "error": format!("Article {} not found", id) })
+                    }
+                }
+                Err(_) => serde_json::json!({ "error": format!("Article {} not found", id) }),
+            }
+        }
+
+        "search_articles" => {
+            let query = match args.get("query").and_then(|v| v.as_str()) {
+                Some(q) => q,
+                None => return serde_json::json!({ "error": "Missing required parameter: query" }),
+            };
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+
+            let pattern = format!("%{}%", query);
+            let mut stmt = db.prepare(
+                "SELECT id, title, content, author, created_at, updated_at FROM articles WHERE title LIKE ? OR content LIKE ? ORDER BY updated_at DESC LIMIT ?"
+            ).unwrap();
+
+            let articles: Vec<serde_json::Value> = stmt.query_map(rusqlite::params![&pattern, &pattern, limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            }).unwrap().filter_map(|r| r.ok()).map(|(id, title, content, author, created_at, updated_at)| {
+                mcp_article_to_json(db, id, &title, &content, &author, &created_at, &updated_at)
+            }).collect();
+
+            serde_json::json!({ "articles": articles, "count": articles.len() })
+        }
+
+        "list_categories" => {
+            let mut stmt = db.prepare(
+                "SELECT c.name, COUNT(ac.article_id) as article_count FROM categories c LEFT JOIN article_categories ac ON c.id = ac.category_id GROUP BY c.id, c.name ORDER BY c.name"
+            ).unwrap();
+
+            let categories: Vec<serde_json::Value> = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }).unwrap().filter_map(|r| r.ok()).map(|(name, count)| {
+                serde_json::json!({ "name": name, "article_count": count })
+            }).collect();
+
+            serde_json::json!({ "categories": categories })
+        }
+
+        "upload_image" => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+            let filename = match args.get("filename").and_then(|v| v.as_str()) {
+                Some(f) => f,
+                None => return serde_json::json!({ "error": "Missing required parameter: filename" }),
+            };
+            let data_b64 = match args.get("data").and_then(|v| v.as_str()) {
+                Some(d) => d,
+                None => return serde_json::json!({ "error": "Missing required parameter: data" }),
+            };
+            let content_type = args.get("content_type").and_then(|v| v.as_str()).unwrap_or("image/png");
+
+            // Decode base64
+            let image_data = match BASE64.decode(data_b64) {
+                Ok(d) => d,
+                Err(e) => return serde_json::json!({ "error": format!("Invalid base64 data: {}", e) }),
+            };
+
+            // Determine media type
+            let media_type = if content_type.starts_with("image/") {
+                "image"
+            } else if content_type.starts_with("video/") {
+                "video"
+            } else if content_type.starts_with("audio/") {
+                "audio"
+            } else {
+                "file"
+            };
+
+            let now = chrono::Utc::now();
+            let year = now.format("%Y").to_string();
+            let month = now.format("%m").to_string();
+
+            // Create directory
+            let dir_path = format!("static/media/{}/{}", year, month);
+            if std::fs::create_dir_all(&dir_path).is_err() {
+                return serde_json::json!({ "error": "Failed to create media directory" });
+            }
+
+            // Process image: convert to WebP and generate thumbnail
+            let mut final_name = filename.to_string();
+            let mut final_data = image_data.clone();
+            let mut thumbnail_name: Option<String> = None;
+            let mut thumbnail_data: Option<Vec<u8>> = None;
+
+            if media_type == "image" {
+                // Convert to WebP
+                let webp_name = std::path::Path::new(filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image")
+                    .to_string() + ".webp";
+
+                if let Ok(img) = image::load_from_memory(&image_data) {
+                    // Save main image as WebP
+                    let mut buffer = std::io::Cursor::new(Vec::new());
+                    if img.write_to(&mut buffer, image::ImageFormat::WebP).is_ok() {
+                        final_name = webp_name.clone();
+                        final_data = buffer.into_inner();
+                    }
+
+                    // Generate thumbnail (max 300x300)
+                    let thumb = img.thumbnail(300, 300);
+                    let mut thumb_buffer = std::io::Cursor::new(Vec::new());
+                    let thumb_name = format!("thumb_{}", webp_name);
+                    let has_thumbnail = thumb.write_to(&mut thumb_buffer, image::ImageFormat::WebP).is_ok();
+                    if has_thumbnail {
+                        thumbnail_name = Some(thumb_name);
+                        thumbnail_data = Some(thumb_buffer.into_inner());
+                    }
+                }
+            }
+
+            let file_path = format!("{}/{}", year, month);
+            let full_path = format!("{}/{}", dir_path, final_name);
+
+            // Save main file
+            if std::fs::write(&full_path, &final_data).is_err() {
+                return serde_json::json!({ "error": "Failed to save image" });
+            }
+
+            // Check if we have thumbnail before moving
+            let has_thumbnail = thumbnail_name.is_some() && thumbnail_data.is_some();
+
+            // Save thumbnail if generated
+            if let (Some(thumb_name), Some(thumb_data)) = (thumbnail_name, thumbnail_data) {
+                let thumb_path = format!("{}/{}", dir_path, thumb_name);
+                let _ = std::fs::write(&thumb_path, &thumb_data);
+            }
+
+            // Insert into database
+            let _ = db.execute(
+                "INSERT INTO media (path, name, size, media_type, uploaded_at) VALUES (?, ?, ?, ?, ?)",
+                (&file_path, &final_name, final_data.len() as i64, media_type, now.to_rfc3339()),
+            );
+
+            let image_url = format!("/media/{}/{}", file_path, final_name);
+            let markdown = format!("![{}]({})", final_name, image_url);
+
+            serde_json::json!({
+                "success": true,
+                "url": image_url,
+                "markdown": markdown,
+                "filename": final_name,
+                "size": final_data.len(),
+                "has_thumbnail": has_thumbnail
+            })
+        }
+
+        _ => serde_json::json!({ "error": format!("Unknown tool: {}", name) }),
+    }
+}
+
+async fn mcp_http_handler(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    // Extract Bearer token from Authorization header
+    let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let token = match auth_header {
+        Some(h) if h.starts_with("Bearer ") => &h[7..],
+        _ => {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Missing or invalid Authorization header. Use: Bearer <token>" }
+                })),
+            ).into_response();
+        }
+    };
+
+    // Authenticate user by token
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let user = match get_user_by_mcp_token(&db, token) {
+        Some(u) => u,
+        None => {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Invalid MCP token" }
+                })),
+            ).into_response();
+        }
+    };
+    drop(db);
+
+    // Parse JSON-RPC request
+    let request: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+            })).into_response();
+        }
+    };
+
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    let result = match method {
+        "initialize" => serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "kb-mcp", "version": "0.1.0" }
+        }),
+        "initialized" => serde_json::json!({}),
+        "tools/list" => serde_json::json!({
+            "tools": [
+                { "name": "list_articles", "description": "List all articles (supports pagination)", "inputSchema": { "type": "object", "properties": { "limit": { "type": "number", "description": "Max articles to return (default: 20)" }, "offset": { "type": "number", "description": "Pagination offset (default: 0)" } } } },
+                { "name": "get_article", "description": "Get a single article by ID", "inputSchema": { "type": "object", "properties": { "id": { "type": "number", "description": "Article ID" } }, "required": ["id"] } },
+                { "name": "create_article", "description": "Create a new article. Author will be set to your display name.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string", "description": "Article title" }, "content": { "type": "string", "description": "Article content in Markdown" }, "categories": { "type": "string", "description": "Comma-separated categories" } }, "required": ["title", "content"] } },
+                { "name": "update_article", "description": "Update an existing article (only your own articles, or any if admin)", "inputSchema": { "type": "object", "properties": { "id": { "type": "number", "description": "Article ID" }, "title": { "type": "string" }, "content": { "type": "string" }, "categories": { "type": "string" } }, "required": ["id"] } },
+                { "name": "delete_article", "description": "Delete an article (only your own, or any if admin)", "inputSchema": { "type": "object", "properties": { "id": { "type": "number" } }, "required": ["id"] } },
+                { "name": "search_articles", "description": "Search articles by title or content", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "number" } }, "required": ["query"] } },
+                { "name": "list_categories", "description": "List all categories with article counts", "inputSchema": { "type": "object", "properties": {} } },
+                { "name": "upload_image", "description": "Upload an image to the media library. Returns the image URL for use in articles.", "inputSchema": { "type": "object", "properties": { "filename": { "type": "string", "description": "Original filename" }, "data": { "type": "string", "description": "Base64 encoded image data" }, "content_type": { "type": "string", "description": "MIME type (e.g., image/png, image/jpeg)" } }, "required": ["filename", "data"] } }
+            ]
+        }),
+        "tools/call" => {
+            let params = request.get("params").cloned().unwrap_or(serde_json::json!({}));
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let arguments = params.get("arguments").cloned();
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let result = handle_mcp_tool(&db, &user, name, arguments);
+            serde_json::json!({ "content": [{ "type": "text", "text": result.to_string() }] })
+        }
+        _ => {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            })).into_response();
+        }
+    };
+
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })).into_response()
 }
 
 async fn admin_create_role(
@@ -1852,7 +3004,7 @@ async fn admin_create_role(
     }
 
     let permissions_str = form.permissions.join(",");
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.execute(
         "INSERT INTO roles (name, description, permissions) VALUES (?, ?, ?)",
         (&form.name, &form.description, &permissions_str),
@@ -1870,7 +3022,7 @@ async fn admin_delete_role(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     // Don't delete default roles
     let role_name: String = db.query_row("SELECT name FROM roles WHERE id = ?", [role_id], |row| row.get(0)).unwrap_or_default();
     if role_name != "admin" && role_name != "editor" && role_name != "viewer" {
@@ -1889,7 +3041,7 @@ async fn admin_assign_role(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let role_name: String = db.query_row("SELECT name FROM roles WHERE id = ?", [role_id], |row| row.get(0)).unwrap_or_default();
     let _ = db.execute("UPDATE users SET role_id = ?, role = ? WHERE id = ?", (&role_id, role_name.as_str(), &user_id));
     Redirect::to("/admin/users").into_response()
@@ -1905,161 +3057,850 @@ async fn admin_delete_category(
         return Redirect::to("/").into_response();
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.execute("DELETE FROM article_categories WHERE category_id IN (SELECT id FROM categories WHERE name = ?)", [&category_name]);
     let _ = db.execute("DELETE FROM categories WHERE name = ?", [&category_name]);
     Redirect::to("/admin/categories").into_response()
 }
 
-#[tokio::main]
-async fn main() {
-    let conn = Connection::open("kb.db").unwrap();
+// Project management endpoints
+#[derive(Template)]
+#[template(path = "admin/projects.html")]
+struct AdminProjectsTemplate {
+    current_user: Option<User>,
+    projects: Vec<Project>,
+}
 
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            display_name TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'user',
-            feishu_open_id TEXT UNIQUE,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )",
-        [],
-    )
-    .unwrap();
-
-    // 添加 feishu_open_id 列（如果不存在）
-    let _ = conn.execute("ALTER TABLE users ADD COLUMN feishu_open_id TEXT", []);
-    let _ = conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_feishu_open_id ON users(feishu_open_id) WHERE feishu_open_id IS NOT NULL", []);
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS articles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            author TEXT,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )",
-        [],
-    )
-    .unwrap();
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS sessions (
-            token TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        )",
-        [],
-    )
-    .unwrap();
-
-    // Categories and tags tables
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL
-        )",
-        [],
-    ).unwrap();
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS tags (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL
-        )",
-        [],
-    ).unwrap();
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS article_categories (
-            article_id INTEGER,
-            category_id INTEGER,
-            PRIMARY KEY (article_id, category_id),
-            FOREIGN KEY (article_id) REFERENCES articles(id),
-            FOREIGN KEY (category_id) REFERENCES categories(id)
-        )",
-        [],
-    ).unwrap();
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS article_tags (
-            article_id INTEGER,
-            tag_id INTEGER,
-            PRIMARY KEY (article_id, tag_id),
-            FOREIGN KEY (article_id) REFERENCES articles(id),
-            FOREIGN KEY (tag_id) REFERENCES tags(id)
-        )",
-        [],
-    ).unwrap();
-
-    // Roles table
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS roles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            description TEXT,
-            permissions TEXT
-        )",
-        [],
-    ).unwrap();
-
-    // Media table
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS media (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            path TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            media_type TEXT NOT NULL,
-            uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )",
-        [],
-    ).unwrap();
-
-    // Add role_id to users if not exists
-    let _ = conn.execute("ALTER TABLE users ADD COLUMN role_id INTEGER REFERENCES roles(id)", []);
-
-    // Insert default roles if not exists
-    let role_count: i64 = conn.query_row("SELECT COUNT(*) FROM roles", [], |row| row.get(0)).unwrap_or(0);
-    if role_count == 0 {
-        conn.execute(
-            "INSERT INTO roles (name, description, permissions) VALUES (?, ?, ?)",
-            ("admin", "系统管理员", "all"),
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO roles (name, description, permissions) VALUES (?, ?, ?)",
-            ("editor", "内容编辑", "article:read,article:write,category:read"),
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO roles (name, description, permissions) VALUES (?, ?, ?)",
-            ("viewer", "普通用户", "article:read"),
-        ).unwrap();
-
-        // Update admin user with role_id
-        let admin_role_id: i64 = conn.query_row("SELECT id FROM roles WHERE name = 'admin'", [], |row| row.get(0)).unwrap();
-        let _ = conn.execute("UPDATE users SET role_id = ? WHERE role = 'admin'", [admin_role_id]);
-        let editor_role_id: i64 = conn.query_row("SELECT id FROM roles WHERE name = 'editor'", [], |row| row.get(0)).unwrap();
-        let _ = conn.execute("UPDATE users SET role_id = ? WHERE role = 'user'", [editor_role_id]);
+async fn admin_projects_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
     }
 
-    // Create default admin if not exists
-    let admin_exists: bool = conn.query_row(
-        "SELECT COUNT(*) FROM users WHERE username = 'admin'",
-        [],
-        |row| Ok(row.get::<_, i64>(0)? > 0),
-    ).unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let projects = get_all_projects_with_count(&db);
 
-    if !admin_exists {
-        let password_hash = hash("admin123", DEFAULT_COST).unwrap();
-        conn.execute(
-            "INSERT INTO users (username, password_hash, display_name, role) VALUES ('admin', ?, 'Admin', 'admin')",
-            [&password_hash],
-        ).unwrap();
-        println!("Created default admin user (username: admin, password: admin123)");
+    Html(AdminProjectsTemplate { current_user, projects }.render().unwrap()).into_response()
+}
+
+async fn admin_create_project(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<ProjectForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let project_name = form.name.trim();
+    if project_name.is_empty() {
+        return Redirect::to("/admin/projects?error=name_required").into_response();
+    }
+
+    if db
+        .execute(
+            "INSERT INTO projects (name, description) VALUES (?, ?)",
+            (project_name, &form.description),
+        )
+        .is_err()
+    {
+        return Redirect::to("/admin/projects?error=create_failed").into_response();
+    }
+
+    let project_id = db.last_insert_rowid();
+    if tasks::ensure_project_owner(&db, project_id, current_user.as_ref().unwrap().id).is_err() {
+        let _ = db.execute("DELETE FROM projects WHERE id = ?", [project_id]);
+        return Redirect::to("/admin/projects?error=owner_failed").into_response();
+    }
+
+    Redirect::to("/admin/projects").into_response()
+}
+
+async fn admin_delete_project(
+    jar: CookieJar,
+    Path(project_id): Path<i64>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if tasks::count_tasks_for_project(&db, project_id).unwrap_or(1) > 0 {
+        return Redirect::to("/admin/projects?error=tasks_exist").into_response();
+    }
+
+    let _ = db.execute("DELETE FROM article_projects WHERE project_id = ?", [project_id]);
+    let _ = db.execute("DELETE FROM projects WHERE id = ?", [project_id]);
+    Redirect::to("/admin/projects").into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskListQuery {
+    project_id: Option<String>,
+    assignee_id: Option<String>,
+    status: Option<String>,
+    priority: Option<String>,
+    q: Option<String>,
+    overdue: Option<String>,
+    view: Option<String>,
+    month: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskCreateForm {
+    csrf_token: String,
+    project_id: i64,
+    title: String,
+    description: Option<String>,
+    status: Option<String>,
+    priority: String,
+    assignee_id: Option<String>,
+    start_date: Option<String>,
+    due_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskUpdateForm {
+    csrf_token: String,
+    project_id: i64,
+    title: String,
+    description: Option<String>,
+    status: String,
+    priority: String,
+    assignee_id: Option<String>,
+    start_date: Option<String>,
+    due_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskStatusForm {
+    csrf_token: String,
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskCommentForm {
+    csrf_token: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectMemberForm {
+    csrf_token: String,
+    user_id: i64,
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectMemberRemoveForm {
+    csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "admin/tasks.html")]
+struct AdminTasksTemplate {
+    current_user: Option<User>,
+    tasks: Vec<tasks::TaskView>,
+    projects: Vec<tasks::ProjectOption>,
+    assignees: Vec<tasks::UserOption>,
+    filters: tasks::TaskFilters,
+    project_filter: String,
+    assignee_filter: String,
+    error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/task_board.html")]
+struct AdminTaskBoardTemplate {
+    current_user: Option<User>,
+    columns: Vec<tasks::StatusColumn>,
+    projects: Vec<tasks::ProjectOption>,
+    assignees: Vec<tasks::UserOption>,
+    filters: tasks::TaskFilters,
+    project_filter: String,
+    assignee_filter: String,
+    error: Option<String>,
+    csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "admin/task_calendar.html")]
+struct AdminTaskCalendarTemplate {
+    current_user: Option<User>,
+    weeks: Vec<Vec<tasks::CalendarDay>>,
+    projects: Vec<tasks::ProjectOption>,
+    assignees: Vec<tasks::UserOption>,
+    filters: tasks::TaskFilters,
+    project_filter: String,
+    assignee_filter: String,
+    month: String,
+    previous_month: String,
+    next_month: String,
+    error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/project_detail.html")]
+struct AdminProjectDetailTemplate {
+    current_user: Option<User>,
+    project: tasks::ProjectDetail,
+    members: Vec<tasks::ProjectMember>,
+    users: Vec<tasks::UserOption>,
+    tasks: Vec<tasks::TaskView>,
+    summary: tasks::ProjectSummary,
+    workloads: Vec<tasks::MemberWorkload>,
+    activities: Vec<tasks::ProjectActivity>,
+    can_manage_members: bool,
+    can_create_task: bool,
+    error: Option<String>,
+    csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "admin/task_detail.html")]
+struct AdminTaskDetailTemplate {
+    current_user: Option<User>,
+    task: tasks::TaskRecord,
+    project_name: String,
+    assignee_name: String,
+    assignees: Vec<tasks::UserOption>,
+    comments: Vec<tasks::TaskComment>,
+    activities: Vec<tasks::TaskActivity>,
+    can_change_status: bool,
+    can_edit_fields: bool,
+    can_comment: bool,
+    error: Option<String>,
+    csrf_token: String,
+}
+
+fn user_is_admin(user: &User) -> bool {
+    user.role == "admin"
+}
+
+fn optional_id_to_i64(value: Option<String>) -> Result<Option<i64>, String> {
+    let Some(value) = value.map(|item| item.trim().to_string()).filter(|item| !item.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| "负责人 ID 无效".to_string())
+}
+
+fn task_error_message(error: Option<&str>) -> Option<String> {
+    match error {
+        Some("permission") => Some("无权限执行该操作".to_string()),
+        Some("csrf") => Some("会话校验失败，请重新提交".to_string()),
+        Some("not_found") => Some("任务不存在或已被删除".to_string()),
+        Some("invalid") => Some("任务信息不完整或格式不正确".to_string()),
+        Some("last_owner") => Some("项目必须保留至少一名负责人".to_string()),
+        Some("create_failed") => Some("创建任务失败，请检查标题、日期和负责人".to_string()),
+        Some("update_failed") => Some("更新任务失败，请检查标题、日期和负责人".to_string()),
+        Some("comment_failed") => Some("评论提交失败，请检查内容长度".to_string()),
+        Some("member_failed") => Some("成员保存失败，请选择有效用户".to_string()),
+        _ => None,
+    }
+}
+
+fn redirect_to_error(path: &str, code: &str) -> Response {
+    Redirect::to(&format!("{}?error={}", path, code)).into_response()
+}
+
+async fn admin_tasks_page(
+    jar: CookieJar,
+    Query(query): Query<TaskListQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user.clone() else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let is_admin = user_is_admin(&user);
+    let project_id = optional_id_to_i64(query.project_id.clone()).unwrap_or_default();
+    let assignee_id = optional_id_to_i64(query.assignee_id.clone()).unwrap_or_default();
+    let filters = tasks::TaskFilters {
+        project_id,
+        assignee_id,
+        status: query.status.unwrap_or_default(),
+        priority: query.priority.unwrap_or_default(),
+        keyword: query.q.unwrap_or_default(),
+        overdue: query.overdue.as_deref() == Some("1"),
+    };
+
+    let task_list = tasks::list_tasks(&db, &filters, user.id, is_admin).unwrap_or_default();
+    let projects = tasks::list_project_options(&db, user.id, is_admin).unwrap_or_default();
+    let assignees = tasks::list_user_options(&db).unwrap_or_default();
+    let project_filter = query.project_id.unwrap_or_default();
+    let assignee_filter = query.assignee_id.unwrap_or_default();
+    let error = task_error_message(query.error.as_deref());
+    let view = query.view.unwrap_or_else(|| "list".to_string());
+    let requested_month = query
+        .month
+        .filter(|month| !month.trim().is_empty())
+        .unwrap_or_else(tasks::current_month);
+
+    if view == "board" {
+        let columns = tasks::tasks_by_status(task_list);
+        return Html(AdminTaskBoardTemplate {
+            current_user,
+            columns,
+            projects,
+            assignees,
+            filters,
+            project_filter,
+            assignee_filter,
+            error,
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+        }
+        .render()
+        .unwrap())
+        .into_response();
+    }
+
+    if view == "calendar" {
+        let (weeks, month) = match tasks::build_calendar(&task_list, &requested_month) {
+            Ok(weeks) => (weeks, requested_month),
+            Err(_) => {
+                let month = tasks::current_month();
+                (tasks::build_calendar(&task_list, &month).unwrap_or_default(), month)
+            }
+        };
+        let previous_month = tasks::shift_month(&month, -1).unwrap_or_else(|_| month.clone());
+        let next_month = tasks::shift_month(&month, 1).unwrap_or_else(|_| month.clone());
+        return Html(AdminTaskCalendarTemplate {
+            current_user,
+            weeks,
+            projects,
+            assignees,
+            filters,
+            project_filter,
+            assignee_filter,
+            month,
+            previous_month,
+            next_month,
+            error,
+        }
+        .render()
+        .unwrap())
+        .into_response();
+    }
+
+    Html(AdminTasksTemplate {
+        current_user,
+        tasks: task_list,
+        projects,
+        assignees,
+        filters,
+        project_filter,
+        assignee_filter,
+        error,
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn admin_project_detail(
+    jar: CookieJar,
+    Path(project_id): Path<i64>,
+    Query(query): Query<TaskListQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user.clone() else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let is_admin = user_is_admin(&user);
+    let access = match tasks::build_project_access(&db, user.id, project_id, is_admin) {
+        Ok(access) => access,
+        Err(_) => return Redirect::to("/admin/projects").into_response(),
+    };
+    if !access.can(tasks::ProjectAction::View) {
+        return Redirect::to("/admin/projects").into_response();
+    }
+
+    let project = match tasks::get_project_detail(&db, project_id) {
+        Ok(Some(project)) => project,
+        _ => return Redirect::to("/admin/projects").into_response(),
+    };
+    let members = tasks::list_project_members(&db, project_id).unwrap_or_default();
+    let users = tasks::list_user_options(&db).unwrap_or_default();
+    let task_list = tasks::list_project_tasks(&db, project_id, user.id, is_admin).unwrap_or_default();
+    let summary = tasks::project_summary(&db, project_id).unwrap_or(tasks::ProjectSummary {
+        total_tasks: 0,
+        todo_count: 0,
+        in_progress_count: 0,
+        in_review_count: 0,
+        done_count: 0,
+        cancelled_count: 0,
+        overdue_count: 0,
+        completion_percent: 0,
+    });
+    let workloads = tasks::project_member_load(&db, project_id).unwrap_or_default();
+    let activities = tasks::project_recent_activities(&db, project_id, 20).unwrap_or_default();
+
+    Html(AdminProjectDetailTemplate {
+        current_user,
+        project,
+        members,
+        users,
+        tasks: task_list,
+        summary,
+        workloads,
+        activities,
+        can_manage_members: access.can(tasks::ProjectAction::ManageMembers),
+        can_create_task: access.can(tasks::ProjectAction::CreateTask),
+        error: task_error_message(query.error.as_deref()),
+        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn admin_task_create(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<TaskCreateForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/projects/{}", form.project_id), "csrf");
+    }
+
+    let is_admin = user_is_admin(&user);
+    let access = match tasks::build_project_access(&db, user.id, form.project_id, is_admin) {
+        Ok(access) => access,
+        Err(_) => return Redirect::to("/admin/projects").into_response(),
+    };
+    let assignee_id = optional_id_to_i64(form.assignee_id).unwrap_or(None);
+    let input = tasks::TaskInput {
+        project_id: form.project_id,
+        title: form.title,
+        description: form.description.unwrap_or_default(),
+        status: form.status.unwrap_or_else(|| "todo".to_string()),
+        priority: form.priority,
+        assignee_id,
+        start_date: form.start_date.unwrap_or_default(),
+        due_date: form.due_date.unwrap_or_default(),
+    };
+
+    match tasks::create_task(&db, input, &access) {
+        Ok(task) => Redirect::to(&format!("/admin/tasks/{}", task.id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/projects/{}", form.project_id), "create_failed"),
+    }
+}
+
+async fn admin_task_detail(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    Query(query): Query<TaskListQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user.clone() else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/admin/tasks", "not_found"),
+    };
+    let access = match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+        Ok(access) => access,
+        Err(_) => return redirect_to_error("/admin/tasks", "permission"),
+    };
+    if !access.can(tasks::ProjectAction::View) {
+        return redirect_to_error("/admin/tasks", "permission");
+    }
+
+    let project_name = tasks::project_option(&db, task.project_id)
+        .ok()
+        .flatten()
+        .map(|project| project.name)
+        .unwrap_or_else(|| "未知项目".to_string());
+    let assignee_name = task
+        .assignee_id
+        .and_then(|assignee_id| {
+            db.query_row(
+                "SELECT display_name FROM users WHERE id = ?1",
+                [assignee_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| "未分配".to_string());
+
+    Html(AdminTaskDetailTemplate {
+        current_user,
+        assignee_name,
+        project_name,
+        assignees: tasks::list_user_options(&db).unwrap_or_default(),
+        comments: tasks::list_comments(&db, task_id).unwrap_or_default(),
+        activities: tasks::list_activities(&db, task_id).unwrap_or_default(),
+        can_change_status: tasks::can_update_task_status(&access, task.assignee_id),
+        can_edit_fields: access.can(tasks::ProjectAction::EditTask),
+        can_comment: access.can(tasks::ProjectAction::Comment),
+        error: task_error_message(query.error.as_deref()),
+        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+        task,
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn admin_task_update(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskUpdateForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+    }
+
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/admin/tasks", "not_found"),
+    };
+    let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
+    let assignee_id = optional_id_to_i64(form.assignee_id).unwrap_or(None);
+    let input = tasks::TaskInput {
+        project_id: form.project_id,
+        title: form.title,
+        description: form.description.unwrap_or_default(),
+        status: form.status,
+        priority: form.priority,
+        assignee_id,
+        start_date: form.start_date.unwrap_or_default(),
+        due_date: form.due_date.unwrap_or_default(),
+    };
+
+    match tasks::update_task_fields(&db, task_id, input, &access) {
+        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "update_failed"),
+    }
+}
+
+async fn admin_task_status(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskStatusForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+    }
+
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/admin/tasks", "not_found"),
+    };
+    let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
+
+    match tasks::update_task_status(&db, task_id, &form.status, &access) {
+        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "update_failed"),
+    }
+}
+
+async fn admin_task_comment(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskCommentForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+    }
+
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/admin/tasks", "not_found"),
+    };
+    let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
+
+    match tasks::add_task_comment(&db, task_id, &form.content, &access) {
+        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "comment_failed"),
+    }
+}
+
+async fn admin_project_member_add(
+    jar: CookieJar,
+    Path(project_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<ProjectMemberForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/projects/{}", project_id), "csrf");
+    }
+
+    let access = tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)).unwrap();
+    if !access.can(tasks::ProjectAction::ManageMembers) {
+        return redirect_to_error(&format!("/admin/projects/{}", project_id), "permission");
+    }
+
+    let role = match tasks::ProjectMemberRole::parse(&form.role) {
+        Ok(role) => role,
+        Err(_) => return redirect_to_error(&format!("/admin/projects/{}", project_id), "member_failed"),
+    };
+
+    match tasks::add_project_member(&db, project_id, form.user_id, role) {
+        Ok(_) => Redirect::to(&format!("/admin/projects/{}", project_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/projects/{}", project_id), "member_failed"),
+    }
+}
+
+async fn admin_project_member_remove(
+    jar: CookieJar,
+    Path((project_id, user_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+    Form(form): Form<ProjectMemberRemoveForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/admin/projects/{}", project_id), "csrf");
+    }
+
+    let access = tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)).unwrap();
+    if !access.can(tasks::ProjectAction::ManageMembers) {
+        return redirect_to_error(&format!("/admin/projects/{}", project_id), "permission");
+    }
+
+    match tasks::remove_project_member(&db, project_id, user_id) {
+        Ok(_) => Redirect::to(&format!("/admin/projects/{}", project_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/admin/projects/{}", project_id), "last_owner"),
+    }
+}
+
+// Backup management
+#[derive(Debug, Clone)]
+struct BackupFile {
+    filename: String,
+    date: String,
+    file_type: String,
+    size: String,
+}
+
+#[derive(Debug, Clone, Template)]
+#[template(path = "admin/backups.html")]
+struct BackupsTemplate {
+    current_user: Option<User>,
+    backups: Vec<BackupFile>,
+    total_backups: usize,
+    total_size: String,
+}
+
+async fn admin_backups_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    let backup_dir = "backups";
+    let mut backups = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(backup_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+                    let metadata = std::fs::metadata(&path).ok();
+                    let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified = metadata.and_then(|m| m.modified().ok());
+                    let date = modified.map(|t| {
+                        let datetime: chrono::DateTime<chrono::Local> = t.into();
+                        datetime.format("%Y-%m-%d %H:%M:%S").to_string()
+                    }).unwrap_or_else(|| "Unknown".to_string());
+
+                    let file_type = if filename.starts_with("kb_db_") {
+                        "database"
+                    } else if filename.starts_with("media_") {
+                        "media"
+                    } else {
+                        "data"
+                    };
+
+                    let size_str = if size < 1024 {
+                        format!("{} B", size)
+                    } else if size < 1024 * 1024 {
+                        format!("{:.1} KB", size as f64 / 1024.0)
+                    } else {
+                        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+                    };
+
+                    backups.push(BackupFile {
+                        filename: filename.to_string(),
+                        date,
+                        file_type: file_type.to_string(),
+                        size: size_str,
+                    });
+                }
+            }
+        }
+    }
+
+    // Sort by date descending
+    backups.sort_by(|a, b| b.date.cmp(&a.date));
+
+    let total_backups = backups.len();
+    let total_size_bytes: u64 = std::fs::read_dir(backup_dir)
+        .map(|entries| {
+            entries.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+        })
+        .unwrap_or(0);
+
+    let total_size = if total_size_bytes < 1024 {
+        format!("{} B", total_size_bytes)
+    } else if total_size_bytes < 1024 * 1024 {
+        format!("{:.1} KB", total_size_bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", total_size_bytes as f64 / (1024.0 * 1024.0))
+    };
+
+    let template = BackupsTemplate {
+        current_user,
+        backups,
+        total_backups,
+        total_size,
+    };
+
+    Html(template.render().unwrap()).into_response()
+}
+
+async fn admin_run_backup(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    // Run backup script
+    let output = tokio::process::Command::new("./backup.sh")
+        .output()
+        .await;
+
+    match output {
+        Ok(_) => Redirect::to("/admin/backups?success=true").into_response(),
+        Err(_) => Redirect::to("/admin/backups?error=true").into_response(),
+    }
+}
+
+async fn admin_delete_backup(
+    jar: CookieJar,
+    Path(filename): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    let backup_path = format!("backups/{}", filename);
+    let _ = std::fs::remove_file(&backup_path);
+
+    Redirect::to("/admin/backups").into_response()
+}
+
+async fn admin_download_backup(
+    jar: CookieJar,
+    Path(filename): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
+        return Redirect::to("/").into_response();
+    }
+
+    let backup_path = format!("backups/{}", filename);
+    match tokio::fs::read(&backup_path).await {
+        Ok(data) => {
+            let content_type = if filename.ends_with(".gz") {
+                "application/gzip"
+            } else {
+                "application/octet-stream"
+            };
+            ([
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::CONTENT_DISPOSITION, &format!("attachment; filename=\"{}\"", filename)),
+            ], data).into_response()
+        }
+        Err(_) => Redirect::to("/admin/backups?error=not_found").into_response(),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let mut conn = Connection::open("kb.db").expect("Failed to open SQLite database");
+    match db::initialize(&mut conn) {
+        Ok(report) => {
+            println!(
+                "Database ready: version={}, users={}, articles={}, projects={}, tasks={}",
+                report.schema_version,
+                report.user_count,
+                report.article_count,
+                report.project_count,
+                report.task_count
+            );
+        }
+        Err(error) => {
+            eprintln!("Database migration failed: {}", error);
+            std::process::exit(1);
+        }
     }
 
     // 飞书配置 - 请替换为你的实际配置
@@ -2082,6 +3923,8 @@ async fn main() {
         .route("/edit/:id", get(edit))
         .route("/update/:id", post(update))
         .route("/delete/:id", post(delete))
+        .route("/media/upload", post(upload_media))
+        .route("/media/api/list", get(api_list_media))
         .route("/search", get(search))
         .route("/author/:author", get(list_by_author))
         .route("/login", get(login_page).post(login_submit))
@@ -2094,7 +3937,26 @@ async fn main() {
         .route("/admin/roles", get(admin_roles_page))
         .route("/admin/articles", get(admin_articles_page))
         .route("/admin/categories", get(admin_categories_page))
+        .route("/admin/projects", get(admin_projects_page))
+        .route("/admin/projects/create", post(admin_create_project))
+        .route("/admin/projects/:id/delete", post(admin_delete_project))
+        .route("/admin/projects/:id", get(admin_project_detail))
+        .route("/admin/projects/:id/members/add", post(admin_project_member_add))
+        .route("/admin/projects/:id/members/:user_id/remove", post(admin_project_member_remove))
+        .route("/admin/tasks", get(admin_tasks_page))
+        .route("/admin/tasks/create", post(admin_task_create))
+        .route("/admin/tasks/:id", get(admin_task_detail))
+        .route("/admin/tasks/:id/update", post(admin_task_update))
+        .route("/admin/tasks/:id/status", post(admin_task_status))
+        .route("/admin/tasks/:id/comment", post(admin_task_comment))
         .route("/admin/settings", get(admin_settings_page).post(admin_update_settings))
+        .route("/admin/mcp", get(admin_mcp_page))
+        .route("/admin/mcp/generate", post(admin_mcp_generate))
+        .route("/admin/mcp/regenerate", post(admin_mcp_regenerate))
+        .route("/profile/mcp", get(user_mcp_page))
+        .route("/profile/mcp/generate", post(user_mcp_generate))
+        .route("/profile/mcp/regenerate", post(user_mcp_regenerate))
+        .route("/api/mcp", post(mcp_http_handler))
         .route("/admin/user/:id/promote", post(admin_promote_user))
         .route("/admin/user/:id/demote", post(admin_demote_user))
         .route("/admin/user/:id/delete", post(admin_delete_user))
@@ -2105,6 +3967,76 @@ async fn main() {
         .route("/admin/media", get(admin_media_page))
         .route("/admin/media/upload", post(admin_upload_media))
         .route("/admin/media/:id/delete", post(admin_delete_media))
+        .route("/admin/backups", get(admin_backups_page))
+        .route("/admin/backups/run", post(admin_run_backup))
+        .route("/admin/backups/:filename/delete", post(admin_delete_backup))
+        .route("/admin/backups/:filename/download", get(admin_download_backup))
+        .route("/api/beautify", post(|jar: CookieJar, State(state): State<AppState>, Json(form): Json<BeautifyForm>| async move {
+            let current_user = get_current_user(&jar, &state);
+            if current_user.is_none() {
+                return Json(serde_json::json!({"error": "未登录"}));
+            }
+
+            let (ai_api_url, ai_api_key, ai_model) = {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    get_setting(&db, "ai_api_url").unwrap_or_default(),
+                    get_setting(&db, "ai_api_key").unwrap_or_default(),
+                    get_setting(&db, "ai_model").unwrap_or_else(|| "qwen3.7-plus".to_string()),
+                )
+            };
+
+            if ai_api_url.is_empty() || ai_api_key.is_empty() {
+                return Json(serde_json::json!({
+                    "error": "AI 配置未设置，请在系统设置中配置 AI API"
+                }));
+            }
+
+            let prompt = form.prompt.unwrap_or_else(|| "请美化以下 Markdown 文章内容，改善排版、语法和表达，保持原意不变。只返回美化后的 Markdown 内容，不要添加任何解释。".to_string());
+            let full_prompt = format!("{}\n\n{}", prompt, form.content);
+
+            let client = reqwest::Client::new();
+            let result = client
+                .post(&ai_api_url)
+                .header("Authorization", format!("Bearer {}", ai_api_key))
+                .header("Content-Type", "application/json")
+                .json(&serde_json::json!({
+                    "model": ai_model,
+                    "messages": [
+                        {"role": "user", "content": full_prompt}
+                    ],
+                    "max_tokens": 4096
+                }))
+                .send()
+                .await;
+
+            match result {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(json) => {
+                                let content = json["choices"][0]["message"]["content"]
+                                    .as_str()
+                                    .unwrap_or("");
+                                Json(serde_json::json!({ "content": content }))
+                            }
+                            Err(e) => Json(serde_json::json!({
+                                "error": format!("解析 AI 响应失败: {}", e)
+                            })),
+                        }
+                    } else {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        Json(serde_json::json!({
+                            "error": format!("AI API 返回错误 {}: {}", status, body)
+                        }))
+                    }
+                }
+                Err(e) => Json(serde_json::json!({
+                    "error": format!("请求 AI API 失败: {}", e)
+                })),
+            }
+        }))
         .route("/auth/feishu", get(feishu_login))
         .route("/auth/feishu/callback", get(feishu_callback))
         .nest_service("/media", ServeDir::new("static/media"))
