@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>任务看板 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-slate-50 min-h-screen">
+    <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+        <div class="mx-auto max-w-7xl px-4 py-3 flex flex-wrap items-center gap-3">
+            <a href="/" class="text-slate-500 text-sm hover:text-indigo-600 whitespace-nowrap">← 知识库</a>
+            <span class="text-base font-semibold text-slate-800 whitespace-nowrap">📋 任务管理</span>
+            <nav class="flex flex-wrap items-center gap-1"><a href="/tasks" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">列表</a><a href="/tasks?view=board" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap bg-indigo-600 text-white">看板</a><a href="/tasks?view=calendar" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">日历</a><a href="/projects" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">项目</a></nav>
+            <div class="ml-auto flex items-center gap-2">
+                {% if let Some(user) = current_user %}
+                <div class="w-8 h-8 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold">{{ user.display_name.chars().next().unwrap_or('?') }}</div>
+                <span class="text-slate-700 text-sm hidden sm:block">{{ user.display_name }}</span>
+                <form action="/logout" method="post"><button type="submit" class="px-3 py-1.5 text-slate-500 hover:text-slate-800 text-sm whitespace-nowrap">退出</button></form>
+                {% endif %}
+            </div>
+        </div>
+    </header>
+    <main class="mx-auto max-w-7xl px-4 py-6">
+
+        <div class="p-4 md:p-6 space-y-4">
+            {% if let Some(message) = error %}<div class="bg-red-50 border border-red-200 text-red-700 rounded px-4 py-3">{{ message }}</div>{% endif %}
+            <form method="get" action="/tasks" class="bg-white shadow rounded p-4 grid grid-cols-1 md:grid-cols-4 gap-3"><input type="hidden" name="view" value="board"><input type="hidden" name="assignee_id" value="{{ assignee_filter }}"><label><span class="block text-sm mb-1">项目</span><select name="project_id"><option value="">全部</option>{% for project in projects %}<option value="{{ project.id }}"{% if project_filter == project.id.to_string() %} selected{% endif %}>{{ project.name }}</option>{% endfor %}</select></label><label><span class="block text-sm mb-1">负责人</span><select name="assignee_id"><option value="">全部</option>{% for user in assignees %}<option value="{{ user.id }}"{% if assignee_filter == user.id.to_string() %} selected{% endif %}>{{ user.display_name }}</option>{% endfor %}</select></label><label><span class="block text-sm mb-1">关键词</span><input name="q" value="{{ filters.keyword }}"></label><div class="flex items-end gap-2"><button class="px-4 py-2 bg-blue-600 text-white rounded">筛选</button><a href="/tasks?view=board" class="px-4 py-2 bg-gray-100 rounded">重置</a></div></form>
+            <div class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">{% for column in columns %}<section data-status="{{ column.status.as_str() }}" ondragover="allowDrop(event)" ondrop="dropTask(event, '{{ column.status.as_str() }}')" class="min-h-[300px] bg-gray-200/60 rounded-lg p-3"><div class="flex justify-between mb-3"><h3 class="font-semibold">{{ column.label }}</h3><span class="text-sm text-gray-600">{{ column.tasks.len() }}</span></div><div class="space-y-2">{% for task in column.tasks %}<article {% if task.can_update %}draggable="true" ondragstart="dragTask(event, {{ task.id }})"{% endif %} class="bg-white shadow rounded p-3 border-l-4 border-blue-500"><a href="/tasks/{{ task.id }}" class="font-medium text-blue-800 hover:underline">{{ task.title }}</a><div class="text-xs text-gray-500 mt-1">{{ task.project_name }} · {{ task.assignee_name }} · {{ task.priority }}</div>{% match task.due_date %}{% when Some(value) %}<div {% if task.overdue %}class="text-xs mt-1 text-red-600 font-semibold"{% else %}class="text-xs mt-1 text-gray-500"{% endif %}>截止 {{ value }}</div>{% when None %}{% endmatch %}{% if task.can_update %}<form action="/tasks/{{ task.id }}/status" method="post" class="mt-2 flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><select name="status" onchange="this.form.requestSubmit()" class="text-xs border-gray-300 rounded w-full"><option value="todo"{% if task.status.as_str() == "todo" %} selected{% endif %}>待办</option><option value="in_progress"{% if task.status.as_str() == "in_progress" %} selected{% endif %}>进行中</option><option value="in_review"{% if task.status.as_str() == "in_review" %} selected{% endif %}>待验收</option><option value="done"{% if task.status.as_str() == "done" %} selected{% endif %}>已完成</option><option value="cancelled"{% if task.status.as_str() == "cancelled" %} selected{% endif %}>已取消</option></select></form>{% endif %}</article>{% endfor %}{% if column.tasks.is_empty() %}<div class="text-xs text-gray-500 p-4 text-center">暂无任务</div>{% endif %}</div></section>{% endfor %}</div>
+        </div>
+        </main>
+</div>
+<script>
+const taskCsrfToken = "{{ csrf_token }}";
+let draggedTaskId = null;
+
+function allowDrop(event){event.preventDefault(); event.currentTarget.classList.add('ring-2','ring-blue-400')}
+function dragTask(event,id){draggedTaskId=id;event.dataTransfer.effectAllowed='move'}
+function dropTask(event,status){event.preventDefault(); event.currentTarget.classList.remove('ring-2','ring-blue-400'); if(draggedTaskId !== null){ updateTaskStatus(draggedTaskId,status); draggedTaskId=null}}
+async function updateTaskStatus(taskId,status){const body=new URLSearchParams({csrf_token:taskCsrfToken,status});try{await fetch('/tasks/'+taskId+'/status',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});location.reload()}catch(error){window.alert('更新失败：'+error.message)}}
+</script>
+</body></html>
+</html>

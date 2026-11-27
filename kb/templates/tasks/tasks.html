@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>任务列表 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-slate-50 min-h-screen">
+    <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+        <div class="mx-auto max-w-7xl px-4 py-3 flex flex-wrap items-center gap-3">
+            <a href="/" class="text-slate-500 text-sm hover:text-indigo-600 whitespace-nowrap">← 知识库</a>
+            <span class="text-base font-semibold text-slate-800 whitespace-nowrap">📋 任务管理</span>
+            <nav class="flex flex-wrap items-center gap-1"><a href="/tasks" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap bg-indigo-600 text-white">列表</a><a href="/tasks?view=board" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">看板</a><a href="/tasks?view=calendar" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">日历</a><a href="/projects" class="px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap text-slate-600 hover:bg-slate-100">项目</a></nav>
+            <div class="ml-auto flex items-center gap-2">
+                {% if let Some(user) = current_user %}
+                <div class="w-8 h-8 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold">{{ user.display_name.chars().next().unwrap_or('?') }}</div>
+                <span class="text-slate-700 text-sm hidden sm:block">{{ user.display_name }}</span>
+                <form action="/logout" method="post"><button type="submit" class="px-3 py-1.5 text-slate-500 hover:text-slate-800 text-sm whitespace-nowrap">退出</button></form>
+                {% endif %}
+            </div>
+        </div>
+    </header>
+    <main class="mx-auto max-w-7xl px-4 py-6">
+
+            <div class="p-4 md:p-6 space-y-6">
+                {% if let Some(message) = error %}<div class="bg-red-50 text-red-700 border border-red-200 rounded-md px-4 py-3">{{ message }}</div>{% endif %}
+                <div class="bg-white rounded-lg shadow p-4 md:p-6">
+                    <form method="get" action="/tasks" class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">项目</span><select name="project_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for project in projects %}<option value="{{ project.id }}"{% if project_filter == project.id.to_string() %} selected{% endif %}>{{ project.name }}</option>{% endfor %}</select></label>
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">负责人</span><select name="assignee_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for user in assignees %}<option value="{{ user.id }}"{% if assignee_filter == user.id.to_string() %} selected{% endif %}>{{ user.display_name }}</option>{% endfor %}</select></label>
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">状态</span><select name="status" class="w-full border-gray-300 rounded-md"><option value="">全部</option><option value="todo"{% if filters.status == "todo" %} selected{% endif %}>待办</option><option value="in_progress"{% if filters.status == "in_progress" %} selected{% endif %}>进行中</option><option value="in_review"{% if filters.status == "in_review" %} selected{% endif %}>待验收</option><option value="done"{% if filters.status == "done" %} selected{% endif %}>已完成</option><option value="cancelled"{% if filters.status == "cancelled" %} selected{% endif %}>已取消</option></select></label>
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">优先级</span><select name="priority" class="w-full border-gray-300 rounded-md"><option value="">全部</option><option value="low"{% if filters.priority == "low" %} selected{% endif %}>低</option><option value="medium"{% if filters.priority == "medium" %} selected{% endif %}>中</option><option value="high"{% if filters.priority == "high" %} selected{% endif %}>高</option><option value="urgent"{% if filters.priority == "urgent" %} selected{% endif %}>紧急</option></select></label>
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">关键词</span><input type="search" name="q" value="{{ filters.keyword }}" class="w-full border-gray-300 rounded-md"></label>
+                        <div class="text-sm"><span class="block text-gray-700 mb-1">范围</span><label class="inline-flex items-center gap-2"><input type="checkbox" name="overdue" value="1"{% if filters.overdue %} checked{% endif %}><span>仅逾期</span></label></div>
+                        <div class="md:col-span-3 lg:col-span-6 flex gap-2"><button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md">筛选</button><a href="/tasks" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-md">重置</a></div>
+                    </form>
+                </div>
+                <div class="bg-white rounded-lg shadow overflow-hidden">
+                    <div class="overflow-x-auto"><table class="min-w-full divide-y divide-gray-200"><thead class="bg-gray-50"><tr><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">任务</th><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">项目</th><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">负责人</th><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">状态</th><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">优先级</th><th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">截止</th></tr></thead>
+                    <tbody class="divide-y divide-gray-200">{% for task in tasks %}<tr><td class="px-4 py-3"><a href="/tasks/{{ task.id }}" class="text-blue-700 font-medium">{{ task.title }}</a></td><td class="px-4 py-3 text-sm text-gray-600">{{ task.project_name }}</td><td class="px-4 py-3 text-sm text-gray-700">{{ task.assignee_name }}</td><td class="px-4 py-3 text-sm">{{ task.status }}</td><td class="px-4 py-3 text-sm">{{ task.priority }}</td><td class="px-4 py-3 text-sm">{% match task.due_date %}{% when Some(value) %}<span {% if task.overdue %}class="text-red-600 font-semibold"{% endif %}>{{ value }}</span>{% when None %}<span class="text-gray-400">未设置</span>{% endmatch %}</td></tr>{% endfor %}</tbody></table></div>
+                    {% if tasks.is_empty() %}<div class="p-10 text-center text-gray-500">暂无可见任务</div>{% endif %}
+                </div>
+            </div>
+            </main>
+
+
+    
+</body>
+</html>
+</html>

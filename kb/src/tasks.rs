@@ -1064,8 +1064,72 @@ pub fn get_project_detail(
     .map_err(|error| format!("Failed to load project: {}", error))
 }
 
-pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {
-    conn.query_row(
+#[derive(Debug, Clone)]
+pub struct ProjectDirectoryRow {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub article_count: i64,
+    pub open_tasks: i64,
+    pub overdue_tasks: i64,
+    pub done_tasks: i64,
+    pub my_role: Option<String>,
+}
+
+pub fn project_directory(
+    conn: &Connection,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<Vec<ProjectDirectoryRow>, String> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let mut statement = conn
+        .prepare(
+            "SELECT p.id, p.name, COALESCE(p.description, ''),
+                    (SELECT COUNT(*) FROM article_projects ap WHERE ap.project_id = p.id),
+                    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id
+                        AND t.status NOT IN ('done', 'cancelled')),
+                    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id
+                        AND t.due_date IS NOT NULL AND t.due_date < :today
+                        AND t.status NOT IN ('done', 'cancelled')),
+                    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status = 'done'),
+                    (SELECT pm.role FROM project_members pm
+                        WHERE pm.project_id = p.id AND pm.user_id = :user_id)
+             FROM projects p
+             WHERE (:include_admin = 1 OR EXISTS (
+                       SELECT 1 FROM project_members mine
+                       WHERE mine.project_id = p.id AND mine.user_id = :user_id
+                   ))
+             ORDER BY p.name",
+        )
+        .map_err(|error| format!("Failed to prepare project directory: {}", error))?;
+
+    let rows = statement
+        .query_map(
+            named_params! {
+                ":user_id": user_id,
+                ":include_admin": is_admin as i64,
+                ":today": today
+            },
+            |row| {
+                Ok(ProjectDirectoryRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    article_count: row.get(3)?,
+                    open_tasks: row.get(4)?,
+                    overdue_tasks: row.get(5)?,
+                    done_tasks: row.get(6)?,
+                    my_role: row.get(7)?,
+                })
+            },
+        )
+        .map_err(|error| format!("Failed to query project directory: {}", error))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read project directory: {}", error))
+}
+
+pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {    conn.query_row(
         "SELECT id, name FROM projects WHERE id = ?1",
         [project_id],
         |row| {

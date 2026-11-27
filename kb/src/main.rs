@@ -44,6 +44,17 @@ struct ArticleForm {
 struct ProjectForm {
     name: String,
     description: String,
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectDeleteForm {
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectListQuery {
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,14 +138,6 @@ struct Role {
     name: String,
     description: String,
     permissions: String,
-}
-
-#[derive(Debug, Clone)]
-struct Project {
-    id: i64,
-    name: String,
-    description: String,
-    article_count: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -352,29 +355,6 @@ fn get_all_projects(db: &Connection) -> Vec<String> {
     let mut projects = Vec::new();
     if let Ok(mut stmt) = db.prepare("SELECT name FROM projects ORDER BY name") {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-            projects = rows.filter_map(|r| r.ok()).collect();
-        }
-    }
-    projects
-}
-
-fn get_all_projects_with_count(db: &Connection) -> Vec<Project> {
-    let mut projects = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT p.id, p.name, p.description, COUNT(ap.article_id) as article_count
-         FROM projects p
-         LEFT JOIN article_projects ap ON p.id = ap.project_id
-         GROUP BY p.id
-         ORDER BY p.name"
-    ) {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok(Project {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                article_count: row.get(3)?,
-            })
-        }) {
             projects = rows.filter_map(|r| r.ok()).collect();
         }
     }
@@ -3118,30 +3098,45 @@ async fn admin_delete_category(
     Redirect::to("/admin/categories").into_response()
 }
 
-// Project management endpoints
+// Project directory for the task module: any signed-in member sees their own
+// projects, administrators see all of them.
 #[derive(Template)]
-#[template(path = "admin/projects.html")]
-struct AdminProjectsTemplate {
+#[template(path = "tasks/projects.html")]
+struct ProjectsTemplate {
     current_user: Option<User>,
-    projects: Vec<Project>,
+    projects: Vec<tasks::ProjectDirectoryRow>,
+    csrf_token: String,
+    is_admin: bool,
+    error: Option<String>,
 }
 
-async fn admin_projects_page(
+async fn projects_page(
     jar: CookieJar,
+    Query(query): Query<ProjectListQuery>,
     State(state): State<AppState>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
-    if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
-        return Redirect::to("/").into_response();
-    }
+    let Some(user) = current_user.clone() else {
+        return Redirect::to("/login").into_response();
+    };
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let projects = get_all_projects_with_count(&db);
+    let is_admin = user_is_admin(&user);
+    let projects = tasks::project_directory(&db, user.id, is_admin).unwrap_or_default();
 
-    Html(AdminProjectsTemplate { current_user, projects }.render().unwrap()).into_response()
+    Html(ProjectsTemplate {
+        current_user,
+        projects,
+        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+        is_admin,
+        error: project_error_message(query.error.as_deref()),
+    }
+    .render()
+    .unwrap())
+    .into_response()
 }
 
-async fn admin_create_project(
+async fn create_project(
     jar: CookieJar,
     State(state): State<AppState>,
     Form(form): Form<ProjectForm>,
@@ -3152,9 +3147,13 @@ async fn admin_create_project(
     }
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/projects?error=csrf").into_response();
+    }
+
     let project_name = form.name.trim();
     if project_name.is_empty() {
-        return Redirect::to("/admin/projects?error=name_required").into_response();
+        return Redirect::to("/projects?error=name_required").into_response();
     }
 
     if db
@@ -3164,23 +3163,24 @@ async fn admin_create_project(
         )
         .is_err()
     {
-        return Redirect::to("/admin/projects?error=create_failed").into_response();
+        return Redirect::to("/projects?error=create_failed").into_response();
     }
 
     let project_id = db.last_insert_rowid();
     if tasks::ensure_project_owner(&db, project_id, current_user.as_ref().unwrap().id).is_err() {
         let _ = db.execute("DELETE FROM projects WHERE id = ?", [project_id]);
-        return Redirect::to("/admin/projects?error=owner_failed").into_response();
+        return Redirect::to("/projects?error=owner_failed").into_response();
     }
     let _ = tasks::add_feishu_members(&db, Some(project_id));
 
-    Redirect::to("/admin/projects").into_response()
+    Redirect::to("/projects").into_response()
 }
 
-async fn admin_delete_project(
+async fn delete_project(
     jar: CookieJar,
     Path(project_id): Path<i64>,
     State(state): State<AppState>,
+    Form(form): Form<ProjectDeleteForm>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
     if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
@@ -3188,13 +3188,16 @@ async fn admin_delete_project(
     }
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/projects?error=csrf").into_response();
+    }
     if tasks::count_tasks_for_project(&db, project_id).unwrap_or(1) > 0 {
-        return Redirect::to("/admin/projects?error=tasks_exist").into_response();
+        return Redirect::to("/projects?error=tasks_exist").into_response();
     }
 
     let _ = db.execute("DELETE FROM article_projects WHERE project_id = ?", [project_id]);
     let _ = db.execute("DELETE FROM projects WHERE id = ?", [project_id]);
-    Redirect::to("/admin/projects").into_response()
+    Redirect::to("/projects").into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3261,8 +3264,8 @@ struct ProjectMemberRemoveForm {
 }
 
 #[derive(Template)]
-#[template(path = "admin/tasks.html")]
-struct AdminTasksTemplate {
+#[template(path = "tasks/tasks.html")]
+struct TasksTemplate {
     current_user: Option<User>,
     tasks: Vec<tasks::TaskView>,
     projects: Vec<tasks::ProjectOption>,
@@ -3274,8 +3277,8 @@ struct AdminTasksTemplate {
 }
 
 #[derive(Template)]
-#[template(path = "admin/task_board.html")]
-struct AdminTaskBoardTemplate {
+#[template(path = "tasks/task_board.html")]
+struct TaskBoardTemplate {
     current_user: Option<User>,
     columns: Vec<tasks::StatusColumn>,
     projects: Vec<tasks::ProjectOption>,
@@ -3288,8 +3291,8 @@ struct AdminTaskBoardTemplate {
 }
 
 #[derive(Template)]
-#[template(path = "admin/task_calendar.html")]
-struct AdminTaskCalendarTemplate {
+#[template(path = "tasks/task_calendar.html")]
+struct TaskCalendarTemplate {
     current_user: Option<User>,
     weeks: Vec<Vec<tasks::CalendarDay>>,
     projects: Vec<tasks::ProjectOption>,
@@ -3304,8 +3307,8 @@ struct AdminTaskCalendarTemplate {
 }
 
 #[derive(Template)]
-#[template(path = "admin/project_detail.html")]
-struct AdminProjectDetailTemplate {
+#[template(path = "tasks/project_detail.html")]
+struct ProjectDetailTemplate {
     current_user: Option<User>,
     project: tasks::ProjectDetail,
     members: Vec<tasks::ProjectMember>,
@@ -3321,8 +3324,8 @@ struct AdminProjectDetailTemplate {
 }
 
 #[derive(Template)]
-#[template(path = "admin/task_detail.html")]
-struct AdminTaskDetailTemplate {
+#[template(path = "tasks/task_detail.html")]
+struct TaskDetailTemplate {
     current_user: Option<User>,
     task: tasks::TaskRecord,
     project_name: String,
@@ -3370,7 +3373,16 @@ fn redirect_to_error(path: &str, code: &str) -> Response {
     Redirect::to(&format!("{}?error={}", path, code)).into_response()
 }
 
-async fn admin_tasks_page(
+fn project_error_message(error: Option<&str>) -> Option<String> {
+    match error {
+        Some("name_required") => Some("请填写项目名称".to_string()),
+        Some("owner_failed") => Some("创建项目负责人失败，项目已回滚".to_string()),
+        Some("tasks_exist") => Some("项目下还有任务，请先处理任务再删除".to_string()),
+        other => task_error_message(other),
+    }
+}
+
+async fn tasks_page(
     jar: CookieJar,
     Query(query): Query<TaskListQuery>,
     State(state): State<AppState>,
@@ -3407,7 +3419,7 @@ async fn admin_tasks_page(
 
     if view == "board" {
         let columns = tasks::tasks_by_status(task_list);
-        return Html(AdminTaskBoardTemplate {
+        return Html(TaskBoardTemplate {
             current_user,
             columns,
             projects,
@@ -3433,7 +3445,7 @@ async fn admin_tasks_page(
         };
         let previous_month = tasks::shift_month(&month, -1).unwrap_or_else(|_| month.clone());
         let next_month = tasks::shift_month(&month, 1).unwrap_or_else(|_| month.clone());
-        return Html(AdminTaskCalendarTemplate {
+        return Html(TaskCalendarTemplate {
             current_user,
             weeks,
             projects,
@@ -3451,7 +3463,7 @@ async fn admin_tasks_page(
         .into_response();
     }
 
-    Html(AdminTasksTemplate {
+    Html(TasksTemplate {
         current_user,
         tasks: task_list,
         projects,
@@ -3466,7 +3478,7 @@ async fn admin_tasks_page(
     .into_response()
 }
 
-async fn admin_project_detail(
+async fn project_detail_page(
     jar: CookieJar,
     Path(project_id): Path<i64>,
     Query(query): Query<TaskListQuery>,
@@ -3481,15 +3493,15 @@ async fn admin_project_detail(
     let is_admin = user_is_admin(&user);
     let access = match tasks::build_project_access(&db, user.id, project_id, is_admin) {
         Ok(access) => access,
-        Err(_) => return Redirect::to("/admin/projects").into_response(),
+        Err(_) => return Redirect::to("/projects").into_response(),
     };
     if !access.can(tasks::ProjectAction::View) {
-        return Redirect::to("/admin/projects").into_response();
+        return Redirect::to("/projects").into_response();
     }
 
     let project = match tasks::get_project_detail(&db, project_id) {
         Ok(Some(project)) => project,
-        _ => return Redirect::to("/admin/projects").into_response(),
+        _ => return Redirect::to("/projects").into_response(),
     };
     let members = tasks::list_project_members(&db, project_id).unwrap_or_default();
     let users = tasks::list_user_options(&db).unwrap_or_default();
@@ -3507,7 +3519,7 @@ async fn admin_project_detail(
     let workloads = tasks::project_member_load(&db, project_id).unwrap_or_default();
     let activities = tasks::project_recent_activities(&db, project_id, 20).unwrap_or_default();
 
-    Html(AdminProjectDetailTemplate {
+    Html(ProjectDetailTemplate {
         current_user,
         project,
         members,
@@ -3526,7 +3538,7 @@ async fn admin_project_detail(
     .into_response()
 }
 
-async fn admin_task_create(
+async fn task_create(
     jar: CookieJar,
     State(state): State<AppState>,
     Form(form): Form<TaskCreateForm>,
@@ -3538,13 +3550,13 @@ async fn admin_task_create(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/projects/{}", form.project_id), "csrf");
+        return redirect_to_error(&format!("/projects/{}", form.project_id), "csrf");
     }
 
     let is_admin = user_is_admin(&user);
     let access = match tasks::build_project_access(&db, user.id, form.project_id, is_admin) {
         Ok(access) => access,
-        Err(_) => return Redirect::to("/admin/projects").into_response(),
+        Err(_) => return Redirect::to("/projects").into_response(),
     };
     let assignee_id = optional_id_to_i64(form.assignee_id).unwrap_or(None);
     let input = tasks::TaskInput {
@@ -3559,12 +3571,12 @@ async fn admin_task_create(
     };
 
     match tasks::create_task(&db, input, &access) {
-        Ok(task) => Redirect::to(&format!("/admin/tasks/{}", task.id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/projects/{}", form.project_id), "create_failed"),
+        Ok(task) => Redirect::to(&format!("/tasks/{}", task.id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/projects/{}", form.project_id), "create_failed"),
     }
 }
 
-async fn admin_task_detail(
+async fn task_detail_page(
     jar: CookieJar,
     Path(task_id): Path<i64>,
     Query(query): Query<TaskListQuery>,
@@ -3578,14 +3590,14 @@ async fn admin_task_detail(
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let task = match tasks::get_task(&db, task_id) {
         Ok(Some(task)) => task,
-        _ => return redirect_to_error("/admin/tasks", "not_found"),
+        _ => return redirect_to_error("/tasks", "not_found"),
     };
     let access = match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
         Ok(access) => access,
-        Err(_) => return redirect_to_error("/admin/tasks", "permission"),
+        Err(_) => return redirect_to_error("/tasks", "permission"),
     };
     if !access.can(tasks::ProjectAction::View) {
-        return redirect_to_error("/admin/tasks", "permission");
+        return redirect_to_error("/tasks", "permission");
     }
 
     let project_name = tasks::project_option(&db, task.project_id)
@@ -3605,7 +3617,7 @@ async fn admin_task_detail(
         })
         .unwrap_or_else(|| "未分配".to_string());
 
-    Html(AdminTaskDetailTemplate {
+    Html(TaskDetailTemplate {
         current_user,
         assignee_name,
         project_name,
@@ -3624,7 +3636,7 @@ async fn admin_task_detail(
     .into_response()
 }
 
-async fn admin_task_update(
+async fn task_update(
     jar: CookieJar,
     Path(task_id): Path<i64>,
     State(state): State<AppState>,
@@ -3637,12 +3649,12 @@ async fn admin_task_update(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+        return redirect_to_error(&format!("/tasks/{}", task_id), "csrf");
     }
 
     let task = match tasks::get_task(&db, task_id) {
         Ok(Some(task)) => task,
-        _ => return redirect_to_error("/admin/tasks", "not_found"),
+        _ => return redirect_to_error("/tasks", "not_found"),
     };
     let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
     let assignee_id = optional_id_to_i64(form.assignee_id).unwrap_or(None);
@@ -3658,12 +3670,12 @@ async fn admin_task_update(
     };
 
     match tasks::update_task_fields(&db, task_id, input, &access) {
-        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "update_failed"),
+        Ok(_) => Redirect::to(&format!("/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "update_failed"),
     }
 }
 
-async fn admin_task_status(
+async fn task_status(
     jar: CookieJar,
     Path(task_id): Path<i64>,
     State(state): State<AppState>,
@@ -3676,22 +3688,22 @@ async fn admin_task_status(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+        return redirect_to_error(&format!("/tasks/{}", task_id), "csrf");
     }
 
     let task = match tasks::get_task(&db, task_id) {
         Ok(Some(task)) => task,
-        _ => return redirect_to_error("/admin/tasks", "not_found"),
+        _ => return redirect_to_error("/tasks", "not_found"),
     };
     let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
 
     match tasks::update_task_status(&db, task_id, &form.status, &access) {
-        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "update_failed"),
+        Ok(_) => Redirect::to(&format!("/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "update_failed"),
     }
 }
 
-async fn admin_task_comment(
+async fn task_comment(
     jar: CookieJar,
     Path(task_id): Path<i64>,
     State(state): State<AppState>,
@@ -3704,22 +3716,22 @@ async fn admin_task_comment(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/tasks/{}", task_id), "csrf");
+        return redirect_to_error(&format!("/tasks/{}", task_id), "csrf");
     }
 
     let task = match tasks::get_task(&db, task_id) {
         Ok(Some(task)) => task,
-        _ => return redirect_to_error("/admin/tasks", "not_found"),
+        _ => return redirect_to_error("/tasks", "not_found"),
     };
     let access = tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)).unwrap();
 
     match tasks::add_task_comment(&db, task_id, &form.content, &access) {
-        Ok(_) => Redirect::to(&format!("/admin/tasks/{}", task_id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/tasks/{}", task_id), "comment_failed"),
+        Ok(_) => Redirect::to(&format!("/tasks/{}", task_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "comment_failed"),
     }
 }
 
-async fn admin_project_member_add(
+async fn project_member_add(
     jar: CookieJar,
     Path(project_id): Path<i64>,
     State(state): State<AppState>,
@@ -3732,26 +3744,26 @@ async fn admin_project_member_add(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/projects/{}", project_id), "csrf");
+        return redirect_to_error(&format!("/projects/{}", project_id), "csrf");
     }
 
     let access = tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)).unwrap();
     if !access.can(tasks::ProjectAction::ManageMembers) {
-        return redirect_to_error(&format!("/admin/projects/{}", project_id), "permission");
+        return redirect_to_error(&format!("/projects/{}", project_id), "permission");
     }
 
     let role = match tasks::ProjectMemberRole::parse(&form.role) {
         Ok(role) => role,
-        Err(_) => return redirect_to_error(&format!("/admin/projects/{}", project_id), "member_failed"),
+        Err(_) => return redirect_to_error(&format!("/projects/{}", project_id), "member_failed"),
     };
 
     match tasks::add_project_member(&db, project_id, form.user_id, role) {
-        Ok(_) => Redirect::to(&format!("/admin/projects/{}", project_id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/projects/{}", project_id), "member_failed"),
+        Ok(_) => Redirect::to(&format!("/projects/{}", project_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/projects/{}", project_id), "member_failed"),
     }
 }
 
-async fn admin_project_member_remove(
+async fn project_member_remove(
     jar: CookieJar,
     Path((project_id, user_id)): Path<(i64, i64)>,
     State(state): State<AppState>,
@@ -3764,17 +3776,17 @@ async fn admin_project_member_remove(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
-        return redirect_to_error(&format!("/admin/projects/{}", project_id), "csrf");
+        return redirect_to_error(&format!("/projects/{}", project_id), "csrf");
     }
 
     let access = tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)).unwrap();
     if !access.can(tasks::ProjectAction::ManageMembers) {
-        return redirect_to_error(&format!("/admin/projects/{}", project_id), "permission");
+        return redirect_to_error(&format!("/projects/{}", project_id), "permission");
     }
 
     match tasks::remove_project_member(&db, project_id, user_id) {
-        Ok(_) => Redirect::to(&format!("/admin/projects/{}", project_id)).into_response(),
-        Err(_) => redirect_to_error(&format!("/admin/projects/{}", project_id), "last_owner"),
+        Ok(_) => Redirect::to(&format!("/projects/{}", project_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/projects/{}", project_id), "last_owner"),
     }
 }
 
@@ -3993,18 +4005,18 @@ async fn main() {
         .route("/admin/roles", get(admin_roles_page))
         .route("/admin/articles", get(admin_articles_page))
         .route("/admin/categories", get(admin_categories_page))
-        .route("/admin/projects", get(admin_projects_page))
-        .route("/admin/projects/create", post(admin_create_project))
-        .route("/admin/projects/:id/delete", post(admin_delete_project))
-        .route("/admin/projects/:id", get(admin_project_detail))
-        .route("/admin/projects/:id/members/add", post(admin_project_member_add))
-        .route("/admin/projects/:id/members/:user_id/remove", post(admin_project_member_remove))
-        .route("/admin/tasks", get(admin_tasks_page))
-        .route("/admin/tasks/create", post(admin_task_create))
-        .route("/admin/tasks/:id", get(admin_task_detail))
-        .route("/admin/tasks/:id/update", post(admin_task_update))
-        .route("/admin/tasks/:id/status", post(admin_task_status))
-        .route("/admin/tasks/:id/comment", post(admin_task_comment))
+        .route("/projects", get(projects_page))
+        .route("/projects/create", post(create_project))
+        .route("/projects/:id/delete", post(delete_project))
+        .route("/projects/:id", get(project_detail_page))
+        .route("/projects/:id/members/add", post(project_member_add))
+        .route("/projects/:id/members/:user_id/remove", post(project_member_remove))
+        .route("/tasks", get(tasks_page))
+        .route("/tasks/create", post(task_create))
+        .route("/tasks/:id", get(task_detail_page))
+        .route("/tasks/:id/update", post(task_update))
+        .route("/tasks/:id/status", post(task_status))
+        .route("/tasks/:id/comment", post(task_comment))
         .route("/admin/settings", get(admin_settings_page).post(admin_update_settings))
         .route("/admin/mcp", get(admin_mcp_page))
         .route("/admin/mcp/generate", post(admin_mcp_generate))
