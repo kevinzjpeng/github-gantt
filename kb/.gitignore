@@ -3,3 +3,4 @@ kb.db
 *.db
 *.sqlite
 .DS_Store
+/backups

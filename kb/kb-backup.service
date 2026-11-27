@@ -1,0 +1,11 @@
+[Unit]
+Description=Knowledge Base Daily Backup
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/Users/pengtianyu/projects/management/kb/backup.sh
+WorkingDirectory=/Users/pengtianyu/projects/management/kb
+
+[Install]
+WantedBy=default.target
