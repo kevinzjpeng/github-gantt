@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -34,6 +34,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("CSRF migration failed: {}", error))?,
             3 => backfill_feishu_project_members(&transaction)
                 .map_err(|error| format!("Feishu member backfill failed: {}", error))?,
+            4 => ensure_github_schema(&transaction)
+                .map_err(|error| format!("GitHub connector migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -377,6 +379,70 @@ fn backfill_feishu_project_members(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// GitHub issues become tasks, so the connector, the watched repository list and
+/// the per-issue link all live here. Tokens stay server side: templates only ever
+/// receive a masked value, and no query in this module puts one in a log line.
+fn ensure_github_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS github_connectors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            base_url TEXT NOT NULL DEFAULT 'https://api.github.com',
+            token TEXT NOT NULL DEFAULT '',
+            account_login TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_checked_at DATETIME,
+            last_error TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS github_repos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            connector_id INTEGER NOT NULL REFERENCES github_connectors(id) ON DELETE CASCADE,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            full_name TEXT NOT NULL,
+            labels TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_synced_at DATETIME,
+            last_result TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (connector_id, full_name, project_id)
+        );
+        CREATE TABLE IF NOT EXISTS github_sync_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL REFERENCES github_repos(id) ON DELETE CASCADE,
+            trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'auto')),
+            status TEXT NOT NULL CHECK(status IN ('ok', 'error')),
+            created_count INTEGER NOT NULL DEFAULT 0,
+            updated_count INTEGER NOT NULL DEFAULT 0,
+            unchanged_count INTEGER NOT NULL DEFAULT 0,
+            local_newer_count INTEGER NOT NULL DEFAULT 0,
+            ignored_count INTEGER NOT NULL DEFAULT 0,
+            duration_seconds INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_github_repos_project ON github_repos(project_id, enabled);
+        CREATE INDEX IF NOT EXISTS idx_github_sync_runs_repo ON github_sync_runs(repo_id, started_at);"
+    )?;
+
+    ensure_column(
+        conn,
+        "tasks",
+        "github_repo_id",
+        "INTEGER REFERENCES github_repos(id) ON DELETE SET NULL",
+    )?;
+    ensure_column(conn, "tasks", "github_issue_number", "INTEGER")?;
+    ensure_column(conn, "tasks", "github_issue_url", "TEXT")?;
+    ensure_column(conn, "tasks", "github_updated_at", "DATETIME")?;
+    ensure_column(conn, "tasks", "github_synced_at", "DATETIME")?;
+    ensure_column(conn, "tasks", "source", "TEXT NOT NULL DEFAULT 'manual'")?;
+
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_github_issue
+            ON tasks(github_repo_id, github_issue_number) WHERE github_repo_id IS NOT NULL;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +467,82 @@ mod tests {
         assert_eq!(second.schema_version, first.schema_version);
         assert_eq!(second.user_count, first.user_count);
         assert_eq!(admin_count, 1);
+    }
+
+    #[test]
+    fn github_upgrade_keeps_existing_tasks_linkable() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('github')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'hand written')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 4")
+            .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        let (source, repo_id): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT source, github_repo_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, "manual");
+        assert_eq!(repo_id, None);
+
+        conn.execute(
+            "INSERT INTO github_connectors (name, base_url, token) VALUES ('main', 'https://api.github.com', 'secret-token')",
+            [],
+        )
+        .unwrap();
+        let connector_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO github_repos (connector_id, project_id, full_name) VALUES (?1, ?2, 'TechxArtisanStudio/Openterface_QT')",
+            params![connector_id, project_id],
+        )
+        .unwrap();
+        let repo_id = conn.last_insert_rowid();
+
+        // The partial unique index makes a re-sync of the same issue an upsert.
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, source, github_repo_id, github_issue_number)
+             VALUES (?1, 'issue one', 'github', ?2, 7)",
+            params![project_id, repo_id],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO tasks (project_id, title, source, github_repo_id, github_issue_number)
+                 VALUES (?1, 'issue one again', 'github', ?2, 7)",
+                params![project_id, repo_id],
+            )
+            .is_err());
+
+        // Dropping the watched repository keeps the imported tasks on their own link.
+        conn.execute("DELETE FROM github_connectors WHERE id = ?1", [connector_id])
+            .unwrap();
+        let (repo_id, url): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT github_repo_id, github_issue_url FROM tasks WHERE github_issue_number = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(repo_id, None);
+        assert_eq!(url, None);
+
+        let runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM github_sync_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 0);
     }
 
     #[test]

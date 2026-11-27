@@ -1,4 +1,5 @@
 mod db;
+mod github;
 mod tasks;
 
 use askama::Template;
