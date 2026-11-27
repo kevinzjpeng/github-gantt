@@ -158,6 +158,14 @@ That is the rule exactly: 12 projects × 13 Feishu accounts = 156 `member` rows,
 2. Left uncommitted on purpose: `kb/.mcp.json`, `kb/mcp-config.json` (local SSH client config), `kb/check_db.py`, `kb/check_article_images.py`, `kb/convert_all_images_to_webp.py`, `.DS_Store`.
 3. PENDING — click 同步飞书用户 once in production to close the live-sync path (the host has real credentials, so the button now works end to end).
 4. Done in the follow-up commit: `deploy.sh` now matches how the host actually runs. It deploys the systemd **user** unit, reads credentials from `~/.config/kb/kb.env` (0600) instead of inlining placeholders, snapshots `kb.db` before the restart, verifies `/login` and the Feishu redirect, and prints the rollback command. `kb-backup.service` was also carrying a Mac path (`/Users/pengtianyu/...`), which would have failed the first 03:00 backup run; it now points at `/home/bbot/projects/kb/backup.sh`. Verified by two consecutive runs from the dev machine: `SECOND_RUN_EXIT=0`, second run reported `keeping existing …/kb.env` with no unit change, service `active`, `Feishu login redirects correctly`.
-5. `src/main.rs:1524` and `src/main.rs:1559` log full Feishu `app_access_token` / `user_access_token` responses to the journal, so live tokens are readable via `journalctl --user -u kb`. Worth turning into a redacted log line.
-6. Linger is still off for `bbot`, so the user-level `kb.service` will not come back after a reboot. Needs `sudo loginctl enable-linger bbot` on the host.
+5. Done in `d13ebe2`: the Feishu callback no longer logs token endpoint bodies. `feishu_response_status` reports only `code`, `msg` and byte length, and parse failures log the serde error instead of the raw body. Production proof after the restart at 23:02:
+
+   ```
+   Feishu app_access_token response: code=0 msg=ok bytes=166
+   Feishu user_access_token response: code=20003 msg=The code passed is invalid. ... bytes=105
+   ```
+
+   Residual exposure: entries written before the fix are still in the user journal, with the last leaked login at 22:53. Access tokens expire within 7200s and refresh tokens within 259200s, so the window closes on its own; clearing them needs journal rotation/vacuum, which requires root on the host.
+6. Linger is enabled (`Linger=yes`), verified by three further `./deploy.sh` runs that no longer warn and by `default.target.wants/kb.service` plus `timers.target.wants/kb-backup.timer`.
+7. `src/main.rs:1904` still prints whole Feishu department API responses, which carries directory data rather than credentials.
 
