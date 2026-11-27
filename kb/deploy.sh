@@ -41,9 +41,11 @@ require_credential() {
 sync_to_host() {
     [ -d "$SCRIPT_DIR/src" ] || die "no src/ next to this script"
     log "syncing code to $DEPLOY_SSH_HOST:$PROJECT_DIR"
-    rsync -a --checksum --itemize-changes -e "ssh ${SSH[*]}" \
+    # src/ and templates/ mirror the repository, so deleted pages must disappear
+    # from the host too; Askama still compiles the paths the binary uses.
+    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
         "$SCRIPT_DIR/src/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/src/"
-    rsync -a --checksum --itemize-changes -e "ssh ${SSH[*]}" \
+    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
         "$SCRIPT_DIR/templates/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/templates/"
     rsync -a --checksum --itemize-changes -e "ssh ${SSH[*]}" \
         "$SCRIPT_DIR/Cargo.toml" "$SCRIPT_DIR/Cargo.lock" \
