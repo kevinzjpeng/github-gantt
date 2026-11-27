@@ -96,7 +96,7 @@
                         <h2 class="text-lg md:text-xl font-semibold text-gray-800">用户管理</h2>
                     </div>
                     <div class="flex items-center gap-4">
-                        <form action="/admin/users/sync_feishu" method="post" onsubmit="return confirm('确定从飞书同步用户？这将根据显示名称匹配并关联飞书账号。')">
+                        <form action="/admin/users/sync_feishu" method="post" onsubmit="return confirm('确定从飞书同步用户？飞书通讯录成员会自动成为所有项目的成员。')">
                             <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">🔄 同步飞书用户</button>
                         </form>
                         {% if let Some(user) = current_user %}
@@ -106,6 +106,9 @@
                 </div>
             </header>
             <div class="p-4 md:p-6">
+                {% if let Some(message) = notice %}
+                <div class="mb-4 bg-green-50 border border-green-200 text-green-800 rounded px-4 py-3 text-sm">{{ message }}</div>
+                {% endif %}
                 <div class="bg-white rounded-lg shadow overflow-hidden">
                     <div class="overflow-x-auto">
                         <table class="min-w-full divide-y divide-gray-200">

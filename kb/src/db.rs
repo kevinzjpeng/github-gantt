@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -32,6 +32,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Task migration failed: {}", error))?,
             2 => ensure_csrf_schema(&transaction)
                 .map_err(|error| format!("CSRF migration failed: {}", error))?,
+            3 => backfill_feishu_project_members(&transaction)
+                .map_err(|error| format!("Feishu member backfill failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -353,6 +355,28 @@ fn ensure_csrf_schema(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "sessions", "csrf_token", "TEXT")
 }
 
+// The Feishu directory is the source of project membership, so projects that
+// existed before this rule gets onboarding catch-up rows.
+fn backfill_feishu_project_members(conn: &Connection) -> rusqlite::Result<()> {
+    let added = conn.execute(
+        "INSERT INTO project_members (project_id, user_id, role)
+         SELECT p.id, u.id, 'member'
+           FROM projects p
+           CROSS JOIN users u
+          WHERE u.feishu_open_id IS NOT NULL
+            AND NOT EXISTS (
+                    SELECT 1 FROM project_members pm
+                    WHERE pm.project_id = p.id AND pm.user_id = u.id
+                )",
+        [],
+    )?;
+
+    if added > 0 {
+        eprintln!("Backfilled {} Feishu project memberships", added);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +401,49 @@ mod tests {
         assert_eq!(second.schema_version, first.schema_version);
         assert_eq!(second.user_count, first.user_count);
         assert_eq!(admin_count, 1);
+    }
+
+    #[test]
+    fn feishu_members_are_backfilled_when_upgrading() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, feishu_open_id)
+             VALUES ('feishuQA', 'hash', '飞书QA', 'user', 'ou_backfill')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('legacy')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute("DELETE FROM project_members", [])
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 3")
+            .unwrap();
+
+        initialize(&mut conn).unwrap();
+
+        let member_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'member'",
+                [project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(member_count, 1);
+
+        conn.execute_batch("PRAGMA user_version = 3")
+            .unwrap();
+        initialize(&mut conn).unwrap();
+        let member_count_after_second_run = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ?1",
+                [project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(member_count_after_second_run, 1);
     }
 
     #[test]

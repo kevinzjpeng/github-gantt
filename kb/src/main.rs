@@ -511,6 +511,15 @@ struct AdminUsersTemplate {
     current_user: Option<User>,
     users: Vec<User>,
     roles: Vec<Role>,
+    notice: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UsersQuery {
+    sync_success: Option<String>,
+    updated: Option<String>,
+    created: Option<String>,
+    members: Option<String>,
 }
 
 #[derive(Template)]
@@ -1617,6 +1626,9 @@ async fn feishu_callback(
         db.last_insert_rowid()
     };
 
+    // 飞书通讯录即项目成员：登录时补齐尚未加入的项目
+    let _ = tasks::add_feishu_members(&db, None);
+
     // 5. 创建 session
     let (token, _csrf_token) = create_session(&db, user_id).unwrap();
 
@@ -1759,6 +1771,7 @@ async fn admin_dashboard(
 
 async fn admin_users_page(
     jar: CookieJar,
+    Query(query): Query<UsersQuery>,
     State(state): State<AppState>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
@@ -1782,7 +1795,18 @@ async fn admin_users_page(
 
     let roles = get_all_roles(&db);
 
-    Html(AdminUsersTemplate { current_user, users, roles }.render().unwrap()).into_response()
+    let notice = if query.sync_success.as_deref() == Some("true") {
+        Some(format!(
+            "飞书同步完成：更新 {} 人，新增 {} 人，新增项目成员关系 {} 条。飞书通讯录成员会自动加入所有项目。",
+            query.updated.unwrap_or_default(),
+            query.created.unwrap_or_default(),
+            query.members.unwrap_or_default()
+        ))
+    } else {
+        None
+    };
+
+    Html(AdminUsersTemplate { current_user, users, roles, notice }.render().unwrap()).into_response()
 }
 
 // Sync Feishu organization users with local users
@@ -1987,8 +2011,20 @@ async fn admin_sync_feishu_users(
         }
     }
 
-    println!("Synced {} Feishu users: {} updated, {} created", feishu_users.len(), updated_count, created_count);
-    Redirect::to(&format!("/admin/users?sync_success=true&updated={}&created={}", updated_count, created_count)).into_response()
+    let member_count = tasks::add_feishu_members(&db, None).unwrap_or(0);
+
+    println!(
+        "Synced {} Feishu users: {} updated, {} created, {} project memberships added",
+        feishu_users.len(),
+        updated_count,
+        created_count,
+        member_count
+    );
+    Redirect::to(&format!(
+        "/admin/users?sync_success=true&updated={}&created={}&members={}",
+        updated_count, created_count, member_count
+    ))
+    .into_response()
 }
 
 async fn admin_roles_page(
@@ -3117,6 +3153,7 @@ async fn admin_create_project(
         let _ = db.execute("DELETE FROM projects WHERE id = ?", [project_id]);
         return Redirect::to("/admin/projects?error=owner_failed").into_response();
     }
+    let _ = tasks::add_feishu_members(&db, Some(project_id));
 
     Redirect::to("/admin/projects").into_response()
 }

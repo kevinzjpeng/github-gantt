@@ -348,6 +348,28 @@ pub fn ensure_project_owner(
     add_project_member(conn, project_id, user_id, ProjectMemberRole::Owner)
 }
 
+/// Mirrors the Feishu directory into project membership.
+/// Existing rows keep their role so a hand-promoted owner is never demoted.
+pub fn add_feishu_members(
+    conn: &Connection,
+    project_id: Option<i64>,
+) -> Result<usize, String> {
+    conn.execute(
+        "INSERT INTO project_members (project_id, user_id, role)
+         SELECT p.id, u.id, 'member'
+           FROM projects p
+           CROSS JOIN users u
+          WHERE u.feishu_open_id IS NOT NULL
+            AND (:project_id IS NULL OR p.id = :project_id)
+            AND NOT EXISTS (
+                    SELECT 1 FROM project_members pm
+                    WHERE pm.project_id = p.id AND pm.user_id = u.id
+                )",
+        named_params! { ":project_id": project_id },
+    )
+    .map_err(|error| format!("Failed to mirror Feishu members into projects: {}", error))
+}
+
 pub fn remove_project_member(
     conn: &Connection,
     project_id: i64,
@@ -1604,5 +1626,49 @@ mod tests {
         let tasks = list_tasks(&conn, &TaskFilters::default(), member_id, false).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].project_id, visible_project);
+    }
+
+    fn insert_feishu_user(conn: &Connection, username: &str, open_id: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, feishu_open_id)
+             VALUES (?1, 'test', ?1, 'user', ?2)",
+            params![username, open_id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn feishu_directory_members_mirror_into_projects() {
+        let conn = initialized_conn();
+        let local_only = insert_user(&conn, "local-only", "user");
+        let feishu_a = insert_feishu_user(&conn, "feishu-a", "ou_a");
+        let feishu_b = insert_feishu_user(&conn, "feishu-b", "ou_b");
+        let first = insert_project(&conn, "first");
+        let second = insert_project(&conn, "second");
+
+        add_feishu_members(&conn, Some(first)).unwrap();
+        assert_eq!(list_project_members(&conn, first).unwrap().len(), 2);
+        assert!(list_project_members(&conn, second).unwrap().is_empty());
+
+        let added = add_feishu_members(&conn, None).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(list_project_members(&conn, second).unwrap().len(), 2);
+        assert_eq!(project_member_role(&conn, second, local_only).unwrap(), None);
+
+        add_project_member(&conn, first, feishu_a, ProjectMemberRole::Owner).unwrap();
+        assert_eq!(add_feishu_members(&conn, None).unwrap(), 0);
+        assert_eq!(
+            project_member_role(&conn, first, feishu_a).unwrap(),
+            Some(ProjectMemberRole::Owner)
+        );
+
+        remove_project_member(&conn, first, feishu_b).unwrap();
+        assert!(project_member_role(&conn, first, feishu_b).unwrap().is_none());
+        assert_eq!(add_feishu_members(&conn, None).unwrap(), 1);
+        assert_eq!(
+            project_member_role(&conn, first, feishu_b).unwrap(),
+            Some(ProjectMemberRole::Member)
+        );
     }
 }
