@@ -1492,6 +1492,25 @@ async fn feishu_login(State(state): State<AppState>) -> impl IntoResponse {
     Redirect::to(&auth_url)
 }
 
+// Feishu token endpoints answer with live access and refresh tokens, so only
+// the status fields may reach the journal.
+fn feishu_response_status(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => {
+            let code = value["code"]
+                .as_i64()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let message = value["msg"]
+                .as_str()
+                .or_else(|| value["message"].as_str())
+                .unwrap_or("-");
+            format!("code={} msg={} bytes={}", code, message, body.len())
+        }
+        Err(_) => format!("unparsable body bytes={}", body.len()),
+    }
+}
+
 async fn feishu_callback(
     jar: CookieJar,
     State(state): State<AppState>,
@@ -1521,12 +1540,12 @@ async fn feishu_callback(
     };
 
     let token_text = token_resp.text().await.unwrap_or_default();
-    eprintln!("Feishu app_access_token response: {}", token_text);
+    eprintln!("Feishu app_access_token response: {}", feishu_response_status(&token_text));
 
     let token_data: serde_json::Value = match serde_json::from_str(&token_text) {
         Ok(data) => data,
         Err(e) => {
-            eprintln!("Failed to parse token response: {:?}, raw: {}", e, token_text);
+            eprintln!("Failed to parse token response: {:?}", e);
             return Redirect::to("/login?error=feishu_token_parse_failed").into_response();
         }
     };
@@ -1556,12 +1575,12 @@ async fn feishu_callback(
     };
 
     let user_token_text = user_token_resp.text().await.unwrap_or_default();
-    eprintln!("Feishu user_access_token response: {}", user_token_text);
+    eprintln!("Feishu user_access_token response: {}", feishu_response_status(&user_token_text));
 
     let user_token_data: FeishuTokenResponse = match serde_json::from_str(&user_token_text) {
         Ok(data) => data,
         Err(e) => {
-            eprintln!("Failed to parse user token response: {:?}, raw: {}", e, user_token_text);
+            eprintln!("Failed to parse user token response: {:?}", e);
             return Redirect::to("/login?error=feishu_user_token_parse_failed").into_response();
         }
     };
@@ -4085,4 +4104,42 @@ async fn main() {
     println!("Default admin: username=admin, password=admin123");
     println!("Feishu login: http://localhost:{}/auth/feishu", port);
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod feishu_log_tests {
+    use super::feishu_response_status;
+
+    #[test]
+    fn token_bodies_reduce_to_status_fields() {
+        let body = r#"{"code":0,"msg":"ok","app_access_token":"t-secret","tenant_access_token":"t-secret","expire":7200}"#;
+        let line = feishu_response_status(body);
+        assert_eq!(line, format!("code=0 msg=ok bytes={}", body.len()));
+        assert!(!line.contains("secret"));
+    }
+
+    #[test]
+    fn nested_user_token_response_hides_access_token() {
+        let body = r#"{"code":0,"message":"success","data":{"access_token":"u-secret","refresh_token":"ur-secret"}}"#;
+        let line = feishu_response_status(body);
+        assert_eq!(line, format!("code=0 msg=success bytes={}", body.len()));
+        assert!(!line.contains("secret"));
+    }
+
+    #[test]
+    fn error_responses_stay_readable() {
+        let body = r#"{"code":10003,"msg":"invalid app_id"}"#;
+        assert_eq!(
+            feishu_response_status(body),
+            format!("code=10003 msg=invalid app_id bytes={}", body.len())
+        );
+    }
+
+    #[test]
+    fn unparsable_bodies_only_report_length() {
+        assert_eq!(
+            feishu_response_status("plain text body"),
+            "unparsable body bytes=15"
+        );
+    }
 }
