@@ -3212,6 +3212,7 @@ struct TaskListQuery {
     view: Option<String>,
     month: Option<String>,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3320,6 +3321,8 @@ struct ProjectDetailTemplate {
     activities: Vec<tasks::ProjectActivity>,
     can_manage_members: bool,
     can_create_task: bool,
+    repos: Vec<github::WatchedRepo>,
+    notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
 }
@@ -3519,6 +3522,7 @@ async fn project_detail_page(
     });
     let workloads = tasks::project_member_load(&db, project_id).unwrap_or_default();
     let activities = tasks::project_recent_activities(&db, project_id, 20).unwrap_or_default();
+    let repos = github::list_repos(&db, Some(project_id)).unwrap_or_default();
 
     Html(ProjectDetailTemplate {
         current_user,
@@ -3531,6 +3535,8 @@ async fn project_detail_page(
         activities,
         can_manage_members: access.can(tasks::ProjectAction::ManageMembers),
         can_create_task: access.can(tasks::ProjectAction::CreateTask),
+        repos,
+        notice: decoded_notice(query.notice.as_deref()),
         error: task_error_message(query.error.as_deref()),
         csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
     }
@@ -3856,12 +3862,19 @@ fn admin_only(jar: &CookieJar, state: &AppState) -> Result<User, Response> {
 
 /// GitHub answers carry the detail an administrator needs (bad scope, missing
 /// repository), so the outcome travels back as a URL-encoded banner message.
+fn redirect_to_notice(path: &str, notice: &str) -> Response {
+    Redirect::to(&format!("{}?notice={}", path, urlencoding::encode(notice))).into_response()
+}
+
 fn redirect_with_notice(notice: &str) -> Response {
-    Redirect::to(&format!(
-        "/admin/github?notice={}",
-        urlencoding::encode(notice)
-    ))
-    .into_response()
+    redirect_to_notice("/admin/github", notice)
+}
+
+fn decoded_notice(value: Option<&str>) -> Option<String> {
+    value
+        .and_then(|raw| urlencoding::decode(raw).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn github_sync_interval(db: &Connection) -> i64 {
@@ -3882,12 +3895,7 @@ async fn admin_github_page(
     };
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let notice = query
-        .notice
-        .as_deref()
-        .and_then(|value| urlencoding::decode(value).ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let notice = decoded_notice(query.notice.as_deref());
 
     let connectors = github::list_connectors(&db).unwrap_or_default();
     let repos = github::list_repos(&db, None).unwrap_or_default();
@@ -4169,25 +4177,41 @@ async fn admin_github_sync_all(jar: CookieJar, State(state): State<AppState>, Fo
         return redirect_with_notice("没有可同步的仓库，请先添加连接器和观察仓库");
     }
 
-    let mut total = github::SyncSummary::default();
-    let mut failures = 0;
-    for plan in plans {
-        let summary = run_sync_plan(&state, plan, "manual").await;
-        total.created += summary.created;
-        total.updated += summary.updated;
-        total.unchanged += summary.unchanged;
-        total.local_newer += summary.local_newer;
-        total.ignored += summary.ignored;
-        if !summary.succeeded() {
-            failures += 1;
-        }
-    }
-    total.error = if failures == 0 {
-        None
-    } else {
-        Some(format!("{} 个仓库同步失败", failures))
-    };
+    let total = run_sync_plans(&state, plans, "manual").await;
     redirect_with_notice(&total.message())
+}
+
+/// Project owners refresh the issues they imported without reaching the backend.
+async fn project_github_sync(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(project_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let project_path = format!("/projects/{}", project_id);
+
+    let plans = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+            return redirect_to_notice(&project_path, "CSRF 校验失败，请重新打开项目页面");
+        }
+        let Ok(access) = tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)) else {
+            return Redirect::to("/projects").into_response();
+        };
+        if !access.can(tasks::ProjectAction::CreateTask) {
+            return redirect_to_error(&project_path, "permission");
+        }
+        github::project_sync_plans(&db, project_id).unwrap_or_default()
+    };
+
+    if plans.is_empty() {
+        return redirect_to_notice(&project_path, "这个项目还没有观察中的 GitHub 仓库，请联系管理员在后台添加");
+    }
+    let total = run_sync_plans(&state, plans, "manual").await;
+    redirect_to_notice(&project_path, &total.message())
 }
 
 async fn admin_github_settings(
@@ -4230,6 +4254,33 @@ fn github_guard(jar: &CookieJar, state: &AppState, submitted: Option<&str>) -> R
         return Err(redirect_with_notice("CSRF 校验失败，请重新打开后台页面"));
     }
     Ok(())
+}
+
+async fn run_sync_plans(
+    state: &AppState,
+    plans: Vec<github::SyncPlan>,
+    trigger: &str,
+) -> github::SyncSummary {
+    let mut total = github::SyncSummary::default();
+    let mut failures = 0;
+    for plan in plans {
+        let mut summary = run_sync_plan(state, plan, trigger).await;
+        total.created += summary.created;
+        total.updated += summary.updated;
+        total.unchanged += summary.unchanged;
+        total.local_newer += summary.local_newer;
+        total.ignored += summary.ignored;
+        total.truncated |= summary.truncated;
+        if !summary.succeeded() {
+            failures += 1;
+        }
+        total.errors.append(&mut summary.errors);
+    }
+    if failures > 0 {
+        total.error = Some(format!("{} 个仓库同步失败", failures));
+    }
+    total.errors.truncate(3);
+    total
 }
 
 /// Fetches one watched repository and writes the tasks. The database lock is
@@ -4523,6 +4574,7 @@ async fn main() {
         .route("/projects/:id", get(project_detail_page))
         .route("/projects/:id/members/add", post(project_member_add))
         .route("/projects/:id/members/:user_id/remove", post(project_member_remove))
+        .route("/projects/:id/github/sync", post(project_github_sync))
         .route("/tasks", get(tasks_page))
         .route("/tasks/create", post(task_create))
         .route("/tasks/:id", get(task_detail_page))

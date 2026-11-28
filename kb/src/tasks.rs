@@ -137,6 +137,8 @@ pub struct TaskRecord {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    pub github_url: Option<String>,
+    pub github_synced_at: Option<String>,
 }
 
 impl TaskRecord {
@@ -263,7 +265,7 @@ pub fn get_task(conn: &Connection, task_id: i64) -> Result<Option<TaskRecord>, S
     conn.query_row(
         "SELECT id, project_id, title, description, status, priority, assignee_id,
                 start_date, due_date, created_by_id, created_by_name, created_at,
-                updated_at, completed_at
+                updated_at, completed_at, github_issue_url, github_synced_at
          FROM tasks WHERE id = ?1",
         [task_id],
         map_task,
@@ -297,6 +299,8 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         completed_at: row.get(13)?,
+        github_url: row.get(14)?,
+        github_synced_at: row.get(15)?,
     })
 }
 
@@ -477,6 +481,7 @@ pub struct TaskView {
     pub due_date: Option<String>,
     pub overdue: bool,
     pub can_update: bool,
+    pub github_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -838,7 +843,8 @@ pub fn list_tasks(
                         WHERE pm_owner.project_id = t.project_id
                           AND pm_owner.user_id = :user_id
                           AND pm_owner.role = 'owner'
-                    ) THEN 1 ELSE 0 END AS can_update
+                    ) THEN 1 ELSE 0 END AS can_update,
+                    t.github_issue_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id
@@ -907,6 +913,7 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
             && !matches!(status, TaskStatus::Done | TaskStatus::Cancelled),
         due_date,
         can_update: row.get::<_, i64>(9)? != 0,
+        github_url: row.get(10)?,
     })
 }
 
@@ -925,7 +932,8 @@ pub fn list_project_tasks(
                         WHERE pm_owner.project_id = t.project_id
                           AND pm_owner.user_id = ?2
                           AND pm_owner.role = 'owner'
-                    ) THEN 1 ELSE 0 END AS can_update
+                    ) THEN 1 ELSE 0 END AS can_update,
+                    t.github_issue_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id

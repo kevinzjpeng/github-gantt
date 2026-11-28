@@ -867,6 +867,10 @@ pub fn list_sync_plans(conn: &Connection) -> Result<Vec<SyncPlan>, String> {
     read_plan(conn, "", None)
 }
 
+pub fn project_sync_plans(conn: &Connection, project_id: i64) -> Result<Vec<SyncPlan>, String> {
+    read_plan(conn, "AND r.project_id = ?1", Some(project_id))
+}
+
 pub fn record_run(conn: &Connection, repo_id: i64, trigger: &str, started_at: &str, summary: &SyncSummary) -> Result<(), String> {
     let status = if summary.succeeded() { "ok" } else { "error" };
     let message = truncate_chars(&summary.message(), 500);
@@ -1518,6 +1522,22 @@ mod tests {
         assert_eq!(partial.ignored, 1);
         assert!(!partial.succeeded());
         assert!(partial.message().contains("写入失败"));
+    }
+
+    #[test]
+    fn project_plans_only_cover_their_own_repositories() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        conn.execute("INSERT INTO projects (name) VALUES ('另一个项目')", [])
+            .unwrap();
+        let other_project = conn.last_insert_rowid();
+
+        assert_eq!(project_sync_plans(&conn, plan.project_id).unwrap().len(), 1);
+        assert!(project_sync_plans(&conn, other_project).unwrap().is_empty());
+
+        add_repo(&conn, 1, other_project, "acme/other", "").unwrap();
+        assert_eq!(project_sync_plans(&conn, other_project).unwrap().len(), 1);
+        assert_eq!(list_sync_plans(&conn).unwrap().len(), 2);
     }
 
     #[test]
