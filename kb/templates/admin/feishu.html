@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>飞书连接 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+</head>
+<body class="bg-gray-100">
+    <!-- Mobile sidebar overlay -->
+    <div id="sidebar-overlay" class="fixed inset-0 bg-black/50 z-30 hidden md:hidden" onclick="toggleSidebar()"></div>
+    <div class="flex h-screen">
+                <aside id="sidebar" class="fixed md:static inset-y-0 left-0 w-64 bg-gray-800 text-white flex-shrink-0 z-40 transform -translate-x-full md:translate-x-0 transition-transform duration-200">
+            <div class="p-4 border-b border-gray-700 flex justify-between items-center">
+                <h1 class="text-xl font-bold">知识库管理</h1>
+                <button onclick="toggleSidebar()" class="md:hidden text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
+            </div>
+            <nav class="mt-4 overflow-y-auto h-[calc(100vh-64px)]">
+                <!-- 内容管理 -->
+                <div class="sidebar-section">
+                    <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('content')">
+                        <span class="flex items-center gap-2">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                            <span>📄 内容管理</span>
+                        </span>
+                        <svg id="content-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                    </button>
+                    <div id="content-section" class="sidebar-section-content">
+                        <a href="/admin/articles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">📝 文章管理</a>
+                        <a href="/admin/categories" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">📁 分类管理</a>
+                        <a href="/admin/media" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🖼️ 媒体管理</a>
+                    </div>
+                </div>
+
+                <!-- 系统管理 -->
+                <div class="sidebar-section">
+                    <button type="button" class="sidebar-section-header w-full px-4 py-3 text-left flex items-center justify-between hover:bg-gray-700" onclick="toggleSection('system')">
+                        <span class="flex items-center gap-2">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                            <span>⚙️ 系统管理</span>
+                        </span>
+                        <svg id="system-chevron" class="w-5 h-5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                    </button>
+                    <div id="system-section" class="sidebar-section-content">
+                        <a href="/admin/users" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">👥 用户管理</a>
+                        <a href="/admin/roles" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🔐 角色管理</a>
+                        <a href="/admin/settings" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">⚙️ 系统设置</a>
+                        <a href="/admin/backups" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">💾 备份管理</a>
+                        <a href="/admin/github" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🐙 GitHub 同步</a>
+                        <a href="/admin/feishu" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 bg-gray-700 text-white text-sm">🔵 飞书连接</a>
+                        <a href="/admin/mcp" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🤖 MCP 设置</a>
+                    </div>
+                </div>
+
+                <hr class="my-4 border-gray-700">
+                <a href="/projects" class="block px-4 py-3 hover:bg-gray-700">📋 任务管理</a>
+                <a href="/" class="block px-4 py-3 hover:bg-gray-700">🏠 返回首页</a>
+                <form action="/logout" method="post">
+                    <button type="submit" class="block w-full text-left px-4 py-3 hover:bg-gray-700">🚪 退出登录</button>
+                </form>
+            </nav>
+        </aside>
+
+        <main class="flex-1 overflow-auto">
+            <header class="bg-white shadow-sm border-b sticky top-0 z-20">
+                <div class="px-4 md:px-6 py-4 flex justify-between items-center">
+                    <div class="flex items-center gap-3">
+                        <button onclick="toggleSidebar()" class="md:hidden text-gray-600 hover:text-gray-900 text-2xl leading-none">&#9776;</button>
+                        <h2 class="text-lg md:text-xl font-semibold text-gray-800">🔵 飞书连接</h2>
+                    </div>
+                    <div class="flex items-center gap-4">
+                        <form action="/admin/feishu/sync" method="post" onsubmit="return confirm('确定从飞书拉取通讯录？会新增或更新本地用户，并补齐项目成员。')">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm">🔄 同步通讯录</button>
+                        </form>
+                        {% if let Some(user) = current_user %}
+                        <span class="text-gray-600 text-sm hidden sm:inline">{{ user.display_name }}</span>
+                        {% endif %}
+                    </div>
+                </div>
+            </header>
+            <div class="p-4 md:p-6">
+                {% if let Some(message) = notice %}
+                <div class="mb-6 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">{{ message }}</div>
+                {% endif %}
+
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                        <h3 class="text-lg font-semibold text-gray-900">当前生效配置</h3>
+                        {% if configured %}
+                        <span class="px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700">已配置</span>
+                        {% else %}
+                        <span class="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-800">缺少 App ID 或密钥</span>
+                        {% endif %}
+                    </div>
+                    <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">
+                        <div>
+                            <dt class="text-gray-500">App ID</dt>
+                            <dd class="font-mono break-all">{{ app_id }}</dd>
+                            <dd class="text-xs text-gray-400">来源：{{ app_id_source }}</dd>
+                        </div>
+                        <div>
+                            <dt class="text-gray-500">App Secret</dt>
+                            <dd class="font-mono">{{ secret_label }}</dd>
+                            <dd class="text-xs text-gray-400">来源：{{ secret_source }}</dd>
+                        </div>
+                        <div>
+                            <dt class="text-gray-500">回调地址</dt>
+                            <dd class="font-mono break-all">{{ redirect_uri }}</dd>
+                            <dd class="text-xs text-gray-400">来源：{{ redirect_source }}</dd>
+                        </div>
+                        <div>
+                            <dt class="text-gray-500">接口地址</dt>
+                            <dd class="font-mono break-all">{{ base_url }}</dd>
+                            <dd class="text-xs text-gray-400">来源：{{ base_source }}</dd>
+                        </div>
+                    </dl>
+                    <div class="mt-5 border-t pt-4 space-y-1 text-sm">
+                        <p class="text-gray-500">最近测试：{% if let Some(stamp) = last_check_at %}{{ stamp }}{% else %}从未{% endif %}{% if let Some(result) = last_check_result %} · {{ result }}{% endif %}</p>
+                        <p class="text-gray-500">最近通讯录同步：{% if let Some(stamp) = last_sync_at %}{{ stamp }}{% else %}从未{% endif %}{% if let Some(result) = last_sync_result %} · {{ result }}{% endif %}</p>
+                    </div>
+                    <form action="/admin/feishu/test" method="post" class="mt-4">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="px-4 py-2 bg-gray-800 text-white rounded-md text-sm hover:bg-gray-900">🔍 测试连接</button>
+                    </form>
+                    <p class="text-xs text-gray-500 mt-2">测试只申请一个 tenant_access_token 来验证凭据，不写日志、不落库。</p>
+                </div>
+
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <h3 class="text-lg font-semibold text-gray-900 mb-1">修改配置</h3>
+                    <p class="text-sm text-gray-500 mb-5">保存后立即生效，不需要重启服务。留空的字段保持原值；密钥只显示掩码。</p>
+                    <form action="/admin/feishu" method="post" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">App ID</span>
+                            <input type="text" name="app_id" value="{{ app_id }}" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">App Secret（留空表示不改动）</span>
+                            <input type="password" name="app_secret" autocomplete="new-password" placeholder="{{ secret_label }}" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-sm">
+                        </label>
+                        <label class="text-sm md:col-span-2">
+                            <span class="block text-gray-700 mb-1">回调地址（要和飞书开放平台「安全设置」里的重定向 URL 完全一致）</span>
+                            <input type="text" name="redirect_uri" value="{{ redirect_uri }}" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">接口地址（国内飞书 / 海外 Lark 域名）</span>
+                            <input type="text" name="base_url" value="{{ base_url }}" placeholder="https://open.feishu.cn" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-sm">
+                        </label>
+                        <label class="text-sm flex items-end gap-2 pb-2">
+                            <input type="checkbox" name="clear_secret" value="1" class="rounded border-gray-300">
+                            <span class="text-gray-700">清除已保存的密钥，回退到主机环境变量</span>
+                        </label>
+                        <div class="md:col-span-2">
+                            <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">保存配置</button>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="bg-white rounded-lg shadow p-6">
+                    <h3 class="text-lg font-semibold text-gray-900 mb-3">配对提示</h3>
+                    <ul class="text-sm text-gray-600 space-y-2 list-disc pl-5">
+                        <li>飞书开放平台「安全设置 → 重定向 URL」必须与上面的回调地址一字不差，包含 https 与结尾路径。</li>
+                        <li>通讯录同步需要「获取部门列表 / 获取部门用户」相关权限，授权后要发布应用版本才生效。</li>
+                        <li>这里保存的值优先于主机上的 <code>~/.config/kb/kb.env</code>；环境变量仍是首次部署时的兜底。</li>
+                        <li>密钥只写不读：保存后界面只显示掩码，日志与接口都不回显原文。</li>
+                        <li>飞书通讯录成员会自动成为所有项目的成员，同步只补不改，已有角色不会被覆盖。</li>
+                    </ul>
+                </div>
+
+            </div>
+        </main>
+    </div>
+
+    <script>
+    function toggleSidebar() {
+        const sidebar = document.getElementById('sidebar');
+        const overlay = document.getElementById('sidebar-overlay');
+        sidebar.classList.toggle('-translate-x-full');
+        overlay.classList.toggle('hidden');
+    }
+    function toggleSection(name) {
+        const content = document.getElementById(name + '-section');
+        const chevron = document.getElementById(name + '-chevron');
+        if (content) { content.classList.toggle('hidden'); }
+        if (chevron) { chevron.classList.toggle('rotate-180'); }
+    }
+    </script>
+</body>
+</html>

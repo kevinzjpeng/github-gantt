@@ -30,6 +30,7 @@ struct FeishuConfig {
     app_id: String,
     app_secret: String,
     redirect_uri: String,
+    base_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -494,15 +495,6 @@ struct AdminUsersTemplate {
     current_user: Option<User>,
     users: Vec<User>,
     roles: Vec<Role>,
-    notice: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct UsersQuery {
-    sync_success: Option<String>,
-    updated: Option<String>,
-    created: Option<String>,
-    members: Option<String>,
 }
 
 #[derive(Template)]
@@ -1633,11 +1625,79 @@ async fn profile_password_submit(
     redirect_to_notice("/profile/password", "密码已更新，其他登录状态已失效。")
 }
 
+// --- Feishu connection settings ---
+
+const DEFAULT_FEISHU_BASE_URL: &str = "https://open.feishu.cn";
+const FEISHU_ENV_PLACEHOLDERS: [&str; 2] = ["your_app_id", "your_app_secret"];
+
+/// Feishu and Lark only answer over TLS, so a pasted host or an http:// value is
+/// upgraded instead of trusted.
+fn feishu_base_url(raw: &str) -> String {
+    let value = raw.trim().trim_end_matches('/');
+    let host = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .unwrap_or(value);
+    if host.is_empty() {
+        return DEFAULT_FEISHU_BASE_URL.to_string();
+    }
+    format!("https://{}", host)
+}
+
+fn feishu_api_url(base: &str, path: &str) -> String {
+    format!("{}{}", feishu_base_url(base), path)
+}
+
+fn feishu_setting(db: &Connection, key: &str) -> Option<String> {
+    get_setting(db, key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn feishu_env_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || FEISHU_ENV_PLACEHOLDERS.contains(&value) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// The environment file stays the bootstrap: it is what a host needs before
+/// anybody opens the page, and clearing an override on the page falls back to it.
+fn effective_feishu_config(db: &Connection, from_env: &FeishuConfig) -> FeishuConfig {
+    FeishuConfig {
+        app_id: feishu_setting(db, "feishu_app_id")
+            .or_else(|| feishu_env_value(&from_env.app_id))
+            .unwrap_or_default(),
+        app_secret: feishu_setting(db, "feishu_app_secret")
+            .or_else(|| feishu_env_value(&from_env.app_secret))
+            .unwrap_or_default(),
+        redirect_uri: feishu_setting(db, "feishu_redirect_uri")
+            .or_else(|| feishu_env_value(&from_env.redirect_uri))
+            .unwrap_or_default(),
+        base_url: feishu_base_url(&feishu_setting(db, "feishu_base_url").unwrap_or_default()),
+    }
+}
+
+fn feishu_value_source(db: &Connection, key: &str, env_value: &str) -> &'static str {
+    if feishu_setting(db, key).is_some() {
+        "数据库"
+    } else if feishu_env_value(env_value).is_some() {
+        "环境变量"
+    } else {
+        "未配置"
+    }
+}
+
 // 飞书 OAuth 处理函数
 async fn feishu_login(State(state): State<AppState>) -> impl IntoResponse {
-    let config = &state.feishu_config;
+    let config = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        effective_feishu_config(&db, &state.feishu_config)
+    };
     let auth_url = format!(
-        "https://open.feishu.cn/open-apis/authen/v1/authorize?app_id={}&redirect_uri={}&state={}",
+        "{}?app_id={}&redirect_uri={}&state={}",
+        feishu_api_url(&config.base_url, "/open-apis/authen/v1/authorize"),
         config.app_id,
         urlencoding::encode(&config.redirect_uri),
         Uuid::new_v4()
@@ -1669,14 +1729,20 @@ async fn feishu_callback(
     State(state): State<AppState>,
     Query(query): Query<FeishuAuthCodeQuery>,
 ) -> Response {
-    let config = &state.feishu_config;
+    let config = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        effective_feishu_config(&db, &state.feishu_config)
+    };
 
     // 1. 用 code 换取 access_token
     let client = reqwest::Client::new();
 
     // 先获取 tenant_access_token
     let token_resp = client
-        .post("https://open.feishu.cn/open-apis/auth/v3/app_access_token/internal")
+        .post(feishu_api_url(
+            &config.base_url,
+            "/open-apis/auth/v3/app_access_token/internal",
+        ))
         .json(&serde_json::json!({
             "app_id": config.app_id,
             "app_secret": config.app_secret
@@ -1710,7 +1776,10 @@ async fn feishu_callback(
 
     // 2. 用 user_access_token 获取用户信息
     let user_token_resp = client
-        .post("https://open.feishu.cn/open-apis/authen/v1/oidc/access_token")
+        .post(feishu_api_url(
+            &config.base_url,
+            "/open-apis/authen/v1/oidc/access_token",
+        ))
         .header("Authorization", format!("Bearer {}", app_access_token))
         .json(&serde_json::json!({
             "grant_type": "authorization_code",
@@ -1745,7 +1814,10 @@ async fn feishu_callback(
 
     // 3. 获取用户信息
     let user_info_resp = client
-        .get("https://open.feishu.cn/open-apis/authen/v1/user_info")
+        .get(feishu_api_url(
+            &config.base_url,
+            "/open-apis/authen/v1/user_info",
+        ))
         .header("Authorization", format!("Bearer {}", user_access_token))
         .send()
         .await;
@@ -1943,7 +2015,6 @@ async fn admin_dashboard(
 
 async fn admin_users_page(
     jar: CookieJar,
-    Query(query): Query<UsersQuery>,
     State(state): State<AppState>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
@@ -1967,36 +2038,35 @@ async fn admin_users_page(
 
     let roles = get_all_roles(&db);
 
-    let notice = if query.sync_success.as_deref() == Some("true") {
-        Some(format!(
-            "飞书同步完成：更新 {} 人，新增 {} 人，新增项目成员关系 {} 条。飞书通讯录成员会自动加入所有项目。",
-            query.updated.unwrap_or_default(),
-            query.created.unwrap_or_default(),
-            query.members.unwrap_or_default()
-        ))
-    } else {
-        None
-    };
-
-    Html(AdminUsersTemplate { current_user, users, roles, notice }.render().unwrap()).into_response()
+    Html(AdminUsersTemplate { current_user, users, roles }.render().unwrap()).into_response()
 }
 
 // Sync Feishu organization users with local users
-async fn admin_sync_feishu_users(
+async fn admin_feishu_sync(
     jar: CookieJar,
     State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
     if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
         return Redirect::to("/").into_response();
     }
 
-    let config = &state.feishu_config;
+    let config = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+            return redirect_to_notice("/admin/feishu", "CSRF 校验失败，请重新打开飞书连接页面");
+        }
+        effective_feishu_config(&db, &state.feishu_config)
+    };
     let client = reqwest::Client::new();
 
     // 1. Get tenant_access_token
     let tenant_resp = client
-        .post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal")
+        .post(feishu_api_url(
+            &config.base_url,
+            "/open-apis/auth/v3/tenant_access_token/internal",
+        ))
         .json(&serde_json::json!({
             "app_id": config.app_id,
             "app_secret": config.app_secret
@@ -2006,17 +2076,20 @@ async fn admin_sync_feishu_users(
 
     let tenant_resp = match tenant_resp {
         Ok(resp) => resp,
-        Err(_) => return Redirect::to("/admin/users?error=feishu_token_failed").into_response(),
+        Err(_) => return redirect_to_notice("/admin/feishu", "飞书令牌请求失败，请检查网络或地址"),
     };
 
     let tenant_data: serde_json::Value = match tenant_resp.json().await {
         Ok(data) => data,
-        Err(_) => return Redirect::to("/admin/users?error=feishu_token_parse_failed").into_response(),
+        Err(_) => return redirect_to_notice("/admin/feishu", "飞书令牌响应无法解析"),
     };
 
     let tenant_access_token = match tenant_data["tenant_access_token"].as_str() {
         Some(token) => token,
-        None => return Redirect::to("/admin/users?error=feishu_no_token").into_response(),
+        None => return redirect_to_notice(
+            "/admin/feishu",
+            &format!("飞书未返回令牌：{}", feishu_response_status(&tenant_data.to_string())),
+        ),
     };
 
     // 2. Get all departments recursively
@@ -2037,7 +2110,10 @@ async fn admin_sync_feishu_users(
             }
 
             // Correct API endpoint: department_id in URL path
-            let api_url = format!("https://open.feishu.cn/open-apis/contact/v3/departments/{}/children", dept_id);
+            let api_url = feishu_api_url(
+                &config.base_url,
+                &format!("/open-apis/contact/v3/departments/{}/children", dept_id),
+            );
             let depts_resp = client
                 .get(&api_url)
                 .header("Authorization", format!("Bearer {}", tenant_access_token))
@@ -2103,7 +2179,10 @@ async fn admin_sync_feishu_users(
             }
 
             let users_resp = client
-                .get("https://open.feishu.cn/open-apis/contact/v3/users/find_by_department")
+                .get(feishu_api_url(
+                    &config.base_url,
+                    "/open-apis/contact/v3/users/find_by_department",
+                ))
                 .header("Authorization", format!("Bearer {}", tenant_access_token))
                 .query(&query_params)
                 .send()
@@ -2185,25 +2264,222 @@ async fn admin_sync_feishu_users(
 
     let member_count = tasks::add_feishu_members(&db, None).unwrap_or(0);
 
-    println!(
-        "Synced {} Feishu users: {} updated, {} created, {} project memberships added",
+    let summary = format!(
+        "通讯录 {} 人 · 更新 {} · 新建 {} · 补项目成员 {}",
         feishu_users.len(),
         updated_count,
         created_count,
         member_count
     );
-    Redirect::to(&format!(
-        "/admin/users?sync_success=true&updated={}&created={}&members={}",
-        updated_count, created_count, member_count
-    ))
+    println!("Synced Feishu directory: {}", summary);
+    let _ = set_setting(&db, "feishu_last_sync_at", &github::sql_now());
+    let _ = set_setting(&db, "feishu_last_sync_result", &summary);
+    redirect_to_notice("/admin/feishu", &format!("同步完成：{}", summary))
+}
+
+#[derive(Debug, Deserialize)]
+struct FeishuPageQuery {
+    notice: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FeishuConfigForm {
+    app_id: Option<String>,
+    app_secret: Option<String>,
+    clear_secret: Option<String>,
+    redirect_uri: Option<String>,
+    base_url: Option<String>,
+    csrf_token: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/feishu.html")]
+struct AdminFeishuTemplate {
+    current_user: Option<User>,
+    csrf_token: String,
+    notice: Option<String>,
+    app_id: String,
+    app_id_source: &'static str,
+    secret_label: String,
+    secret_source: &'static str,
+    redirect_uri: String,
+    redirect_source: &'static str,
+    base_url: String,
+    base_source: &'static str,
+    configured: bool,
+    last_check_at: Option<String>,
+    last_check_result: Option<String>,
+    last_sync_at: Option<String>,
+    last_sync_result: Option<String>,
+}
+
+fn trimmed_or_none(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+}
+
+/// Writing an empty value clears the override so the environment file answers
+/// again; this is what keeps the page from trapping a host that has no env file.
+fn save_feishu_setting(db: &Connection, key: &str, raw: &Option<String>) -> bool {
+    match trimmed_or_none(raw.clone()) {
+        Some(value) => set_setting(db, key, &value).is_ok(),
+        None => db
+            .execute("DELETE FROM settings WHERE key = ?1", [key])
+            .map(|_| true)
+            .unwrap_or(false),
+    }
+}
+
+async fn admin_feishu_page(
+    jar: CookieJar,
+    Query(query): Query<FeishuPageQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let effective = effective_feishu_config(&db, &state.feishu_config);
+    let from_env = &state.feishu_config;
+    let secret_label = match feishu_setting(&db, "feishu_app_secret") {
+        Some(value) => github::mask_token(&value),
+        None if feishu_env_value(&from_env.app_secret).is_some() => "未保存（走环境变量）".to_string(),
+        None => "未配置".to_string(),
+    };
+
+    Html(AdminFeishuTemplate {
+        notice: decoded_notice(query.notice.as_deref()),
+        app_id: effective.app_id.clone(),
+        app_id_source: feishu_value_source(&db, "feishu_app_id", &from_env.app_id),
+        secret_label,
+        secret_source: feishu_value_source(&db, "feishu_app_secret", &from_env.app_secret),
+        redirect_uri: effective.redirect_uri.clone(),
+        redirect_source: feishu_value_source(&db, "feishu_redirect_uri", &from_env.redirect_uri),
+        base_url: effective.base_url.clone(),
+        base_source: feishu_value_source(&db, "feishu_base_url", ""),
+        configured: !(effective.app_id.is_empty() || effective.app_secret.is_empty()),
+        last_check_at: feishu_setting(&db, "feishu_last_check_at"),
+        last_check_result: feishu_setting(&db, "feishu_last_check_result"),
+        last_sync_at: feishu_setting(&db, "feishu_last_sync_at"),
+        last_sync_result: feishu_setting(&db, "feishu_last_sync_result"),
+        current_user: Some(user),
+        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+    }
+    .render()
+    .unwrap())
     .into_response()
+}
+
+async fn admin_feishu_save(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<FeishuConfigForm>,
+) -> Response {
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+        return redirect_to_notice("/admin/feishu", "CSRF 校验失败，请重新打开飞书连接页面");
+    }
+    let _ = user;
+
+    let mut saved: Vec<&str> = Vec::new();
+    if save_feishu_setting(&db, "feishu_app_id", &form.app_id) {
+        saved.push("App ID");
+    }
+    if form.clear_secret.is_some() {
+        if db
+            .execute("DELETE FROM settings WHERE key = 'feishu_app_secret'", [])
+            .is_ok()
+        {
+            saved.push("已清除保存的密钥");
+        }
+    } else if let Some(secret) = trimmed_or_none(form.app_secret.clone()) {
+        if set_setting(&db, "feishu_app_secret", &secret).is_ok() {
+            saved.push("App Secret");
+        }
+    }
+    if save_feishu_setting(&db, "feishu_redirect_uri", &form.redirect_uri) {
+        saved.push("回调地址");
+    }
+    let base_url = trimmed_or_none(form.base_url.clone());
+    if save_feishu_setting(
+        &db,
+        "feishu_base_url",
+        &base_url.as_deref().map(|value| feishu_base_url(value).to_string()),
+    ) {
+        saved.push("接口地址");
+    }
+
+    if saved.is_empty() {
+        return redirect_to_notice("/admin/feishu", "没有需要保存的改动（密钥留空即保持不变）");
+    }
+    redirect_to_notice("/admin/feishu", &format!("已保存：{}。改动立即生效，无需重启。", saved.join("、")))
+}
+
+async fn admin_feishu_test(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let config = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+            return redirect_to_notice("/admin/feishu", "CSRF 校验失败，请重新打开飞书连接页面");
+        }
+        let _ = user;
+        effective_feishu_config(&db, &state.feishu_config)
+    };
+
+    if config.app_id.is_empty() || config.app_secret.is_empty() {
+        return redirect_to_notice("/admin/feishu", "还没有可用的 App ID 与密钥：数据库和环境变量都没提供。");
+    }
+
+    let client = reqwest::Client::new();
+    let summary = match client
+        .post(feishu_api_url(
+            &config.base_url,
+            "/open-apis/auth/v3/tenant_access_token/internal",
+        ))
+        .json(&serde_json::json!({
+            "app_id": config.app_id,
+            "app_secret": config.app_secret
+        }))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            if status.is_success() && parsed["code"].as_i64() == Some(0) {
+                "连接成功：已取到 tenant_access_token（只用于本次校验，不记录）".to_string()
+            } else {
+                format!("连接失败：{}", feishu_response_status(&body))
+            }
+        }
+        Err(error) => format!("请求失败：{}", error),
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = set_setting(&db, "feishu_last_check_at", &github::sql_now());
+    let _ = set_setting(&db, "feishu_last_check_result", &summary);
+    redirect_to_notice("/admin/feishu", &summary)
 }
 
 async fn admin_roles_page(
     jar: CookieJar,
     State(state): State<AppState>,
-) -> Response {
-    let current_user = get_current_user(&jar, &state);
+) -> Response {    let current_user = get_current_user(&jar, &state);
     if current_user.is_none() || current_user.as_ref().unwrap().role != "admin" {
         return Redirect::to("/").into_response();
     }
@@ -4817,6 +5093,7 @@ async fn main() {
         app_id: std::env::var("FEISHU_APP_ID").unwrap_or_else(|_| "your_app_id".to_string()),
         app_secret: std::env::var("FEISHU_APP_SECRET").unwrap_or_else(|_| "your_app_secret".to_string()),
         redirect_uri: std::env::var("FEISHU_REDIRECT_URI").unwrap_or_else(|_| "http://localhost:8080/auth/feishu/callback".to_string()),
+        base_url: feishu_base_url(&std::env::var("FEISHU_BASE_URL").unwrap_or_default()),
     };
 
     let state = AppState {
@@ -4842,7 +5119,9 @@ async fn main() {
         .route("/admin", get(admin_dashboard))
         .route("/admin/legacy", get(admin_panel))
         .route("/admin/users", get(admin_users_page))
-        .route("/admin/users/sync_feishu", post(admin_sync_feishu_users))
+        .route("/admin/feishu", get(admin_feishu_page).post(admin_feishu_save))
+        .route("/admin/feishu/test", post(admin_feishu_test))
+        .route("/admin/feishu/sync", post(admin_feishu_sync))
         .route("/admin/roles", get(admin_roles_page))
         .route("/admin/articles", get(admin_articles_page))
         .route("/admin/categories", get(admin_categories_page))
@@ -5075,5 +5354,42 @@ mod password_policy_tests {
             password_change_error("feishu_ou_ca614", "old", "FEISHU_OU_CA614", "FEISHU_OU_CA614"),
             Some("新密码不能与用户名相同")
         );
+    }
+}
+
+#[cfg(test)]
+mod feishu_config_tests {
+    use super::{
+        feishu_api_url, feishu_base_url, feishu_env_value, DEFAULT_FEISHU_BASE_URL,
+    };
+
+    #[test]
+    fn base_url_is_forced_to_https_without_a_trailing_slash() {
+        assert_eq!(feishu_base_url(""), DEFAULT_FEISHU_BASE_URL);
+        assert_eq!(feishu_base_url("   "), DEFAULT_FEISHU_BASE_URL);
+        assert_eq!(feishu_base_url("https://open.feishu.cn/"), "https://open.feishu.cn");
+        assert_eq!(feishu_base_url("http://open.feishu.cn"), "https://open.feishu.cn");
+        assert_eq!(feishu_base_url("open.larksuite.com"), "https://open.larksuite.com");
+    }
+
+    #[test]
+    fn api_urls_are_built_from_the_configured_host() {
+        assert_eq!(
+            feishu_api_url("open.larksuite.com", "/open-apis/auth/v3/tenant_access_token/internal"),
+            "https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal"
+        );
+        // A blank stored value falls back to the Feishu host rather than producing "/open-apis...".
+        assert_eq!(
+            feishu_api_url("", "/open-apis/authen/v1/user_info"),
+            "https://open.feishu.cn/open-apis/authen/v1/user_info"
+        );
+    }
+
+    #[test]
+    fn env_placeholders_count_as_unset() {
+        assert_eq!(feishu_env_value("cli_real_id"), Some("cli_real_id".to_string()));
+        assert_eq!(feishu_env_value("  "), None);
+        assert_eq!(feishu_env_value("your_app_id"), None);
+        assert_eq!(feishu_env_value("your_app_secret"), None);
     }
 }
