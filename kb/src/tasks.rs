@@ -1432,6 +1432,7 @@ mod tests {
         conn.last_insert_rowid()
     }
 
+    #[test]
     fn deleting_a_task_needs_owner_rights_and_clears_child_rows() {
         let conn = initialized_conn();
         let project_id = insert_project(&conn, "delete me");
