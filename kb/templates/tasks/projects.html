@@ -27,6 +27,9 @@
                 {% if let Some(message) = error %}
                 <div class="bg-red-50 border border-red-200 text-red-700 rounded-md px-4 py-3 text-sm">{{ message }}</div>
                 {% endif %}
+                {% if let Some(message) = notice %}
+                <div class="bg-blue-50 border border-blue-200 text-blue-800 rounded-md px-4 py-3 text-sm">{{ message }}</div>
+                {% endif %}
 
                 {% if is_admin %}
                 <div class="bg-white rounded-lg shadow p-6">
@@ -42,8 +45,7 @@
 
                 <div class="bg-white rounded-lg shadow overflow-hidden">
                     <div class="px-6 py-4 border-b flex items-center justify-between">
-                        <h3 class="text-base font-semibold text-gray-900">项目（{{ projects.len() }}）</h3>
-                        <span class="text-xs text-gray-500">飞书通讯录成员自动加入每个项目</span>
+                        <h3 class="text-base font-semibold text-gray-900">项目（{{ projects.len() }}）</h3><div class="flex items-center gap-3">{% if showing_archived %}<a href="/projects" class="text-xs text-indigo-600 hover:underline">只看未归档</a>{% else %}<a href="/projects?archived=1" class="text-xs text-gray-500 hover:text-indigo-600">显示已归档</a>{% endif %}<span class="text-xs text-gray-500">飞书通讯录成员自动加入每个项目</span></div>
                     </div>
                     <div class="overflow-x-auto">
                         <table class="min-w-full divide-y divide-gray-200">
@@ -55,14 +57,15 @@
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">已完成</th>
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">文章</th>
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">我的角色</th>
-                                    {% if is_admin %}<th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">操作</th>{% endif %}
+                                    <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">操作</th>
                                 </tr>
                             </thead>
                             <tbody class="bg-white divide-y divide-gray-200">
                                 {% for project in projects %}
-                                <tr>
+                                <tr {% if project.archived %}class="opacity-60"{% endif %}>
                                     <td class="px-6 py-4 text-sm">
                                         <a class="font-medium text-blue-700 hover:underline" href="/projects/{{ project.id }}">{{ project.name }}</a>
+                                        {% if project.archived %}<span class="ml-1 px-2 py-0.5 rounded-full bg-gray-200 text-gray-600 text-xs">已归档</span>{% endif %}
                                         {% if !project.description.is_empty() %}<div class="text-gray-500 text-xs mt-1">{{ project.description }}</div>{% endif %}
                                         <div class="mt-1"><a href="/tasks?project_id={{ project.id }}" class="text-xs text-gray-500 hover:text-indigo-600">查看任务</a></div>
                                     </td>
@@ -71,14 +74,27 @@
                                     <td class="px-6 py-4 text-sm text-center text-gray-700">{{ project.done_tasks }}</td>
                                     <td class="px-6 py-4 text-sm text-center text-gray-500">{{ project.article_count }}</td>
                                     <td class="px-6 py-4 text-sm text-center">{% match project.my_role %}{% when Some(role) %}<span class="px-2 py-0.5 rounded-full text-xs {% if role == "owner" %}bg-amber-100 text-amber-800{% else %}bg-slate-100 text-slate-700{% endif %}">{% if role == "owner" %}负责人{% else %}成员{% endif %}</span>{% when None %}<span class="text-gray-400 text-xs">-</span>{% endmatch %}</td>
-                                    {% if is_admin %}
-                                    <td class="px-6 py-4 text-sm text-right">
+                                    <td class="px-6 py-4 text-sm text-right whitespace-nowrap">
+                                        {% if project.can_manage %}
+                                        {% if project.archived %}
+                                        <form action="/projects/{{ project.id }}/unarchive" method="post" class="inline">
+                                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                            <button type="submit" class="text-indigo-600 hover:text-indigo-900">恢复</button>
+                                        </form>
+                                        {% else %}
+                                        <form action="/projects/{{ project.id }}/archive" method="post" class="inline" onsubmit="return confirm('归档该项目？任务保留，只是不再出现在默认列表。')">
+                                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                            <button type="submit" class="text-amber-600 hover:text-amber-900">归档</button>
+                                        </form>
+                                        {% endif %}
+                                        {% endif %}
+                                        {% if is_admin %}
                                         <form action="/projects/{{ project.id }}/delete" method="post" class="inline" onsubmit="return confirm('确定删除该项目？')">
                                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                            <button type="submit" class="text-red-600 hover:text-red-900">删除</button>
+                                            <button type="submit" class="text-red-600 hover:text-red-900 ml-2">删除</button>
                                         </form>
+                                        {% endif %}
                                     </td>
-                                    {% endif %}
                                 </tr>
                                 {% endfor %}
                             </tbody>

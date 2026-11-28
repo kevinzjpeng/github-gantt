@@ -56,6 +56,8 @@ struct ProjectDeleteForm {
 #[derive(Debug, Deserialize)]
 struct ProjectListQuery {
     error: Option<String>,
+    notice: Option<String>,
+    archived: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3108,6 +3110,8 @@ struct ProjectsTemplate {
     projects: Vec<tasks::ProjectDirectoryRow>,
     csrf_token: String,
     is_admin: bool,
+    showing_archived: bool,
+    notice: Option<String>,
     error: Option<String>,
 }
 
@@ -3123,13 +3127,16 @@ async fn projects_page(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let is_admin = user_is_admin(&user);
-    let projects = tasks::project_directory(&db, user.id, is_admin).unwrap_or_default();
+    let showing_archived = query.archived.as_deref() == Some("1");
+    let projects = tasks::project_directory(&db, user.id, is_admin, showing_archived).unwrap_or_default();
 
     Html(ProjectsTemplate {
         current_user,
         projects,
         csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
         is_admin,
+        showing_archived,
+        notice: decoded_notice(query.notice.as_deref()),
         error: project_error_message(query.error.as_deref()),
     }
     .render()
@@ -3838,6 +3845,64 @@ async fn project_member_remove(
         Ok(_) => Redirect::to(&format!("/projects/{}", project_id)).into_response(),
         Err(_) => redirect_to_error(&format!("/projects/{}", project_id), "last_owner"),
     }
+}
+
+/// Archiving, not deleting: imported history and article links stay intact, the
+/// project just leaves the default list until somebody restores it.
+async fn set_project_archive(
+    jar: &CookieJar,
+    state: &AppState,
+    project_id: i64,
+    archive: bool,
+    submitted: Option<&str>,
+) -> Response {
+    let Some(user) = get_current_user(jar, state) else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, jar, submitted.unwrap_or("")) {
+        return redirect_to_notice("/projects", "CSRF 校验失败，请重新打开项目列表");
+    }
+    let access = match tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)) {
+        Ok(access) => access,
+        Err(_) => return Redirect::to("/projects").into_response(),
+    };
+    if !access.can(tasks::ProjectAction::ManageMembers) {
+        return redirect_to_error(&format!("/projects/{}", project_id), "permission");
+    }
+    let name = tasks::project_option(&db, project_id)
+        .ok()
+        .flatten()
+        .map(|project| project.name)
+        .unwrap_or_default();
+
+    match tasks::set_project_archived(&db, project_id, archive) {
+        Ok(_) if archive => redirect_to_notice(
+            "/projects",
+            &format!("已归档项目「{}」，点列表上方的「显示已归档」可找回", name),
+        ),
+        Ok(_) => redirect_to_notice("/projects", &format!("已恢复项目「{}」", name)),
+        Err(error) => redirect_to_notice("/projects", &error),
+    }
+}
+
+async fn project_archive(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(project_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    set_project_archive(&jar, &state, project_id, true, form.csrf_token.as_deref()).await
+}
+
+async fn project_unarchive(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(project_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    set_project_archive(&jar, &state, project_id, false, form.csrf_token.as_deref()).await
 }
 
 // --- GitHub connector administration ---
@@ -4618,6 +4683,8 @@ async fn main() {
         .route("/projects/:id/members/add", post(project_member_add))
         .route("/projects/:id/members/:user_id/remove", post(project_member_remove))
         .route("/projects/:id/github/sync", post(project_github_sync))
+        .route("/projects/:id/archive", post(project_archive))
+        .route("/projects/:id/unarchive", post(project_unarchive))
         .route("/tasks", get(tasks_page))
         .route("/tasks/create", post(task_create))
         .route("/tasks/:id", get(task_detail_page))

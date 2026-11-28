@@ -1101,12 +1101,15 @@ pub struct ProjectDirectoryRow {
     pub overdue_tasks: i64,
     pub done_tasks: i64,
     pub my_role: Option<String>,
+    pub archived: bool,
+    pub can_manage: bool,
 }
 
 pub fn project_directory(
     conn: &Connection,
     user_id: i64,
     is_admin: bool,
+    include_archived: bool,
 ) -> Result<Vec<ProjectDirectoryRow>, String> {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let mut statement = conn
@@ -1120,12 +1123,18 @@ pub fn project_directory(
                         AND t.status NOT IN ('done', 'cancelled')),
                     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status = 'done'),
                     (SELECT pm.role FROM project_members pm
-                        WHERE pm.project_id = p.id AND pm.user_id = :user_id)
+                        WHERE pm.project_id = p.id AND pm.user_id = :user_id),
+                    (p.archived_at IS NOT NULL) AS archived,
+                    (CASE WHEN :include_admin = 1 OR EXISTS (
+                        SELECT 1 FROM project_members me
+                        WHERE me.project_id = p.id AND me.user_id = :user_id AND me.role = 'owner'
+                    ) THEN 1 ELSE 0 END) AS can_manage
              FROM projects p
              WHERE (:include_admin = 1 OR EXISTS (
                        SELECT 1 FROM project_members mine
                        WHERE mine.project_id = p.id AND mine.user_id = :user_id
                    ))
+               AND (:include_archived = 1 OR p.archived_at IS NULL)
              ORDER BY p.name",
         )
         .map_err(|error| format!("Failed to prepare project directory: {}", error))?;
@@ -1135,6 +1144,7 @@ pub fn project_directory(
             named_params! {
                 ":user_id": user_id,
                 ":include_admin": is_admin as i64,
+                ":include_archived": include_archived as i64,
                 ":today": today
             },
             |row| {
@@ -1147,6 +1157,8 @@ pub fn project_directory(
                     overdue_tasks: row.get(5)?,
                     done_tasks: row.get(6)?,
                     my_role: row.get(7)?,
+                    archived: row.get::<_, i64>(8)? != 0,
+                    can_manage: row.get::<_, i64>(9)? != 0,
                 })
             },
         )
@@ -1154,6 +1166,21 @@ pub fn project_directory(
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Failed to read project directory: {}", error))
+}
+
+pub fn set_project_archived(conn: &Connection, project_id: i64, archived: bool) -> Result<(), String> {
+    let changed = conn
+        .execute(
+            "UPDATE projects
+                SET archived_at = CASE WHEN ?2 = 1 THEN COALESCE(archived_at, CURRENT_TIMESTAMP) ELSE NULL END
+              WHERE id = ?1",
+            params![project_id, archived as i64],
+        )
+        .map_err(|error| format!("Failed to archive project: {}", error))?;
+    if changed == 0 {
+        return Err("项目不存在".to_string());
+    }
+    Ok(())
 }
 
 pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {    conn.query_row(
@@ -1485,6 +1512,33 @@ mod tests {
         let admin = build_project_access(&conn, 1, other_project, true).unwrap();
         assert!(delete_task(&conn, foreign_task, &admin).is_ok());
     }
+
+    #[test]
+    fn archived_projects_leave_the_default_list_until_restored() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "archive me");
+        let owner_id = insert_user(&conn, "boss", "user");
+        let member_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+
+        let visible = project_directory(&conn, owner_id, false, false).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].can_manage);
+        assert!(!visible[0].archived);
+        assert!(!project_directory(&conn, member_id, false, false).unwrap()[0].can_manage);
+
+        set_project_archived(&conn, project_id, true).unwrap();
+        assert!(project_directory(&conn, owner_id, false, false).unwrap().is_empty());
+        let shown = project_directory(&conn, owner_id, false, true).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].archived);
+
+        set_project_archived(&conn, project_id, false).unwrap();
+        assert_eq!(project_directory(&conn, owner_id, false, false).unwrap().len(), 1);
+        assert!(set_project_archived(&conn, 999, true).is_err());
+    }
+
     #[test]
     fn admin_has_full_access_without_membership() {
         let conn = initialized_conn();
