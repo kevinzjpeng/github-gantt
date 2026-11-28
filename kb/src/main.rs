@@ -3322,6 +3322,7 @@ struct ProjectDetailTemplate {
     can_manage_members: bool,
     can_create_task: bool,
     repos: Vec<github::WatchedRepo>,
+    runs: Vec<github::SyncRun>,
     notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
@@ -3523,6 +3524,7 @@ async fn project_detail_page(
     let workloads = tasks::project_member_load(&db, project_id).unwrap_or_default();
     let activities = tasks::project_recent_activities(&db, project_id, 20).unwrap_or_default();
     let repos = github::list_repos(&db, Some(project_id)).unwrap_or_default();
+    let runs = github::list_project_runs(&db, project_id, 5).unwrap_or_default();
 
     Html(ProjectDetailTemplate {
         current_user,
@@ -3536,6 +3538,7 @@ async fn project_detail_page(
         can_manage_members: access.can(tasks::ProjectAction::ManageMembers),
         can_create_task: access.can(tasks::ProjectAction::CreateTask),
         repos,
+        runs,
         notice: decoded_notice(query.notice.as_deref()),
         error: task_error_message(query.error.as_deref()),
         csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),

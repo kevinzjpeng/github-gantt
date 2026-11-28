@@ -904,6 +904,48 @@ pub fn record_run(conn: &Connection, repo_id: i64, trigger: &str, started_at: &s
     Ok(())
 }
 
+/// Same rows as `list_runs`, narrowed to one project so the project page can show
+/// its own synchronization history without reaching the backend.
+pub fn list_project_runs(
+    conn: &Connection,
+    project_id: i64,
+    limit: i64,
+) -> Result<Vec<SyncRun>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT s.id, r.full_name, p.name, s.trigger_kind, s.status, s.created_count,
+                    s.updated_count, s.unchanged_count, s.local_newer_count, s.ignored_count,
+                    s.duration_seconds, s.message, s.started_at
+               FROM github_sync_runs s
+               JOIN github_repos r ON r.id = s.repo_id
+               JOIN projects p ON p.id = r.project_id
+              WHERE r.project_id = ?1
+              ORDER BY s.id DESC LIMIT ?2",
+        )
+        .map_err(|error| format!("Failed to prepare project sync runs: {}", error))?;
+
+    let rows = statement.query_map(params![project_id, limit], |row| {
+        Ok(SyncRun {
+            id: row.get(0)?,
+            full_name: row.get(1)?,
+            project_name: row.get(2)?,
+            trigger_kind: row.get(3)?,
+            status: row.get(4)?,
+            created_count: row.get(5)?,
+            updated_count: row.get(6)?,
+            unchanged_count: row.get(7)?,
+            local_newer_count: row.get(8)?,
+            ignored_count: row.get(9)?,
+            duration_seconds: row.get(10)?,
+            message: row.get(11)?,
+            started_at: row.get(12)?,
+        })
+    });
+
+    rows.map(|rows| rows.filter_map(|row| row.ok()).collect())
+        .map_err(|error| format!("Failed to read project sync runs: {}", error))
+}
+
 pub fn list_runs(conn: &Connection, limit: i64) -> Result<Vec<SyncRun>, String> {
     let mut statement = conn
         .prepare(
@@ -1538,6 +1580,30 @@ mod tests {
         add_repo(&conn, 1, other_project, "acme/other", "").unwrap();
         assert_eq!(project_sync_plans(&conn, other_project).unwrap().len(), 1);
         assert_eq!(list_sync_plans(&conn).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn project_run_history_is_scoped_and_newest_first() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        conn.execute("INSERT INTO projects (name) VALUES ('别的项目')", [])
+            .unwrap();
+        let other_project = conn.last_insert_rowid();
+        let other_repo = add_repo(&conn, 1, other_project, "acme/other", "").unwrap();
+
+        record_run(&conn, plan.repo_id, "manual", &sql_now(), &SyncSummary::default()).unwrap();
+        record_run(&conn, other_repo, "auto", &sql_now(), &SyncSummary::failed("令牌无效".to_string())).unwrap();
+        record_run(&conn, plan.repo_id, "auto", &sql_now(), &SyncSummary::default()).unwrap();
+
+        let runs = list_project_runs(&conn, plan.project_id, 2).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].trigger_kind, "auto", "newest round first");
+        assert!(runs.iter().all(|run| run.full_name == "acme/widgets"));
+
+        let other_runs = list_project_runs(&conn, other_project, 5).unwrap();
+        assert_eq!(other_runs.len(), 1);
+        assert_eq!(other_runs[0].status, "error");
+        assert!(list_project_runs(&conn, 999, 5).unwrap().is_empty());
     }
 
     #[test]
