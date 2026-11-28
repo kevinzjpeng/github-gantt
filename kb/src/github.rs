@@ -920,7 +920,7 @@ pub fn list_project_runs(
                JOIN github_repos r ON r.id = s.repo_id
                JOIN projects p ON p.id = r.project_id
               WHERE r.project_id = ?1
-              ORDER BY s.id DESC LIMIT ?2",
+              ORDER BY s.started_at DESC, s.id DESC LIMIT ?2",
         )
         .map_err(|error| format!("Failed to prepare project sync runs: {}", error))?;
 
@@ -955,7 +955,7 @@ pub fn list_runs(conn: &Connection, limit: i64) -> Result<Vec<SyncRun>, String> 
                FROM github_sync_runs s
                JOIN github_repos r ON r.id = s.repo_id
                JOIN projects p ON p.id = r.project_id
-              ORDER BY s.id DESC LIMIT ?1",
+              ORDER BY s.started_at DESC, s.id DESC LIMIT ?1",
         )
         .map_err(|error| format!("Failed to prepare sync runs: {}", error))?;
 
@@ -1604,6 +1604,25 @@ mod tests {
         assert_eq!(other_runs.len(), 1);
         assert_eq!(other_runs[0].status, "error");
         assert!(list_project_runs(&conn, 999, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_history_leads_with_the_latest_start_time_not_the_last_insert() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        // A short manual round can finish before a long auto round that started earlier,
+        // so the auto row gets the higher id while being the older run.
+        record_run(&conn, plan.repo_id, "manual", "2026-01-01 09:00:00", &SyncSummary::default())
+            .unwrap();
+        record_run(&conn, plan.repo_id, "auto", "2026-01-01 08:00:00", &SyncSummary::default())
+            .unwrap();
+
+        let runs = list_project_runs(&conn, plan.project_id, 5).unwrap();
+        assert_eq!(runs[0].trigger_kind, "manual", "newest start time first");
+        assert_eq!(runs[1].trigger_kind, "auto");
+
+        let admin_view = list_runs(&conn, 5).unwrap();
+        assert_eq!(admin_view[0].trigger_kind, "manual");
     }
 
     #[test]
