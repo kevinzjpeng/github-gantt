@@ -185,6 +185,7 @@ pub enum ProjectAction {
     EditTask,
     AssignTask,
     CancelTask,
+    DeleteTask,
     Comment,
 }
 
@@ -204,7 +205,8 @@ impl ProjectAccess {
             | ProjectAction::CreateTask
             | ProjectAction::EditTask
             | ProjectAction::AssignTask
-            | ProjectAction::CancelTask => self.member_role == Some(ProjectMemberRole::Owner),
+            | ProjectAction::CancelTask
+            | ProjectAction::DeleteTask => self.member_role == Some(ProjectMemberRole::Owner),
         }
     }
 }
@@ -765,6 +767,23 @@ pub fn update_task_status(
         )?;
         get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
     })
+}
+
+/// Housekeeping for imported issues: the task disappears together with its
+/// comments and activities, so the caller reports what was removed.
+pub fn delete_task(
+    conn: &Connection,
+    task_id: i64,
+    access: &ProjectAccess,
+) -> Result<TaskRecord, String> {
+    let task = get_task(conn, task_id)?.ok_or_else(|| "Task not found".to_string())?;
+    if !access.can(ProjectAction::DeleteTask) || task.project_id != access.project_id {
+        return Err("无权限删除任务".to_string());
+    }
+
+    conn.execute("DELETE FROM tasks WHERE id = ?1", [task_id])
+        .map_err(|error| format!("Failed to delete task: {}", error))?;
+    Ok(task)
 }
 
 pub fn add_task_comment(
@@ -1413,6 +1432,58 @@ mod tests {
         conn.last_insert_rowid()
     }
 
+    fn deleting_a_task_needs_owner_rights_and_clears_child_rows() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "delete me");
+        let owner_id = insert_user(&conn, "boss", "user");
+        let member_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+
+        let task_id = insert_task(&conn, project_id, Some(member_id));
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author_id, author_name, content) VALUES (?1, ?2, 'worker', 'note')",
+            params![task_id, member_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_activities (task_id, actor_id, actor_name, action) VALUES (?1, ?2, 'worker', 'created')",
+            params![task_id, member_id],
+        )
+        .unwrap();
+
+        let member = build_project_access(&conn, member_id, project_id, false).unwrap();
+        assert_eq!(
+            delete_task(&conn, task_id, &member).unwrap_err(),
+            "无权限删除任务"
+        );
+        assert!(get_task(&conn, task_id).unwrap().is_some());
+
+        // Owning another project must not allow deleting across the boundary.
+        let other_project = insert_project(&conn, "other project");
+        add_project_member(&conn, other_project, owner_id, ProjectMemberRole::Owner).unwrap();
+        let foreign_task = insert_task(&conn, other_project, None);
+        let wrong_scope = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        assert!(delete_task(&conn, foreign_task, &wrong_scope).is_err());
+        assert!(get_task(&conn, foreign_task).unwrap().is_some());
+
+        let owner = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let removed = delete_task(&conn, task_id, &owner).unwrap();
+        assert_eq!(removed.id, task_id);
+        assert!(get_task(&conn, task_id).unwrap().is_none());
+
+        let comments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_comments WHERE task_id = ?1", [task_id], |row| row.get(0))
+            .unwrap();
+        let activities: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_activities WHERE task_id = ?1", [task_id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(comments, 0);
+        assert_eq!(activities, 0);
+
+        let admin = build_project_access(&conn, 1, other_project, true).unwrap();
+        assert!(delete_task(&conn, foreign_task, &admin).is_ok());
+    }
     #[test]
     fn admin_has_full_access_without_membership() {
         let conn = initialized_conn();

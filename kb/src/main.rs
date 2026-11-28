@@ -3341,6 +3341,7 @@ struct TaskDetailTemplate {
     can_change_status: bool,
     can_edit_fields: bool,
     can_comment: bool,
+    can_delete_task: bool,
     error: Option<String>,
     csrf_token: String,
 }
@@ -3637,6 +3638,7 @@ async fn task_detail_page(
         can_change_status: tasks::can_update_task_status(&access, task.assignee_id),
         can_edit_fields: access.can(tasks::ProjectAction::EditTask),
         can_comment: access.can(tasks::ProjectAction::Comment),
+        can_delete_task: access.can(tasks::ProjectAction::DeleteTask),
         error: task_error_message(query.error.as_deref()),
         csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
         task,
@@ -3710,6 +3712,44 @@ async fn task_status(
     match tasks::update_task_status(&db, task_id, &form.status, &access) {
         Ok(_) => Redirect::to(&format!("/tasks/{}", task_id)).into_response(),
         Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "update_failed"),
+    }
+}
+
+/// Imported issues accumulate, so an owner needs a way to remove one without
+/// reaching into the database. The notice names what disappeared, because the row
+/// takes its comments and activities with it.
+async fn task_delete(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+        return redirect_to_error(&format!("/tasks/{}", task_id), "csrf");
+    }
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/tasks", "not_found"),
+    };
+    let access = match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+        Ok(access) => access,
+        Err(_) => return Redirect::to("/projects").into_response(),
+    };
+
+    match tasks::delete_task(&db, task_id, &access) {
+        Ok(removed) => {
+            let origin = if removed.github_url.is_some() { "（来自 GitHub）" } else { "" };
+            redirect_to_notice(
+                &format!("/projects/{}", removed.project_id),
+                &format!("已删除任务「{}」{}", removed.title, origin),
+            )
+        }
+        Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "permission"),
     }
 }
 
@@ -4584,6 +4624,7 @@ async fn main() {
         .route("/tasks/:id/update", post(task_update))
         .route("/tasks/:id/status", post(task_status))
         .route("/tasks/:id/comment", post(task_comment))
+        .route("/tasks/:id/delete", post(task_delete))
         .route("/admin/settings", get(admin_settings_page).post(admin_update_settings))
         .route("/admin/mcp", get(admin_mcp_page))
         .route("/admin/mcp/generate", post(admin_mcp_generate))
