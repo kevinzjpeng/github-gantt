@@ -1463,6 +1463,176 @@ async fn logout(
     jar.remove(cookie)
 }
 
+// --- Local password change ---
+
+#[derive(Debug, Deserialize)]
+struct PasswordForm {
+    csrf_token: String,
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfilePasswordQuery {
+    notice: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "profile/password.html")]
+struct ProfilePasswordTemplate {
+    current_user: Option<User>,
+    local_login_enabled: bool,
+    notice: Option<String>,
+    error: Option<String>,
+    csrf_token: String,
+}
+
+/// Accounts created by Feishu login hold a random UUID as their hash, so there is
+/// no current password to prove and nothing local to rotate.
+fn local_login_enabled(user: &User) -> bool {
+    user.feishu_open_id.is_none()
+}
+
+fn password_change_error(
+    username: &str,
+    current: &str,
+    new: &str,
+    confirm: &str,
+) -> Option<&'static str> {
+    if new != confirm {
+        return Some("两次输入的新密码不一致");
+    }
+    if new == current {
+        return Some("新密码不能与当前密码相同");
+    }
+    if new.chars().count() < 10 {
+        return Some("新密码至少 10 位");
+    }
+    let classes = [
+        new.chars().any(|c| c.is_ascii_lowercase()),
+        new.chars().any(|c| c.is_ascii_uppercase()),
+        new.chars().any(|c| c.is_ascii_digit()),
+        new.chars().any(|c| !c.is_alphanumeric()),
+    ];
+    if classes.iter().filter(|present| **present).count() < 3 {
+        return Some("新密码需要包含大写、小写、数字、符号中的至少三类");
+    }
+    if new.eq_ignore_ascii_case(username) {
+        return Some("新密码不能与用户名相同");
+    }
+    None
+}
+
+fn render_password_page(
+    db: &Connection,
+    jar: &CookieJar,
+    user: User,
+    error: Option<String>,
+) -> Response {
+    let local_login = local_login_enabled(&user);
+    Html(ProfilePasswordTemplate {
+        notice: None,
+        local_login_enabled: local_login,
+        current_user: Some(user),
+        error,
+        csrf_token: get_or_create_csrf_token(db, jar).unwrap_or_default(),
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn profile_password_page(
+    jar: CookieJar,
+    Query(query): Query<ProfilePasswordQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let local_login = local_login_enabled(&user);
+    Html(ProfilePasswordTemplate {
+        notice: decoded_notice(query.notice.as_deref()),
+        local_login_enabled: local_login,
+        current_user: Some(user),
+        error: None,
+        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+    }
+    .render()
+    .unwrap())
+    .into_response()
+}
+
+async fn profile_password_submit(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return render_password_page(&db, &jar, user, Some("会话校验失败，请重新提交".to_string()));
+    }
+    if !local_login_enabled(&user) {
+        return render_password_page(
+            &db,
+            &jar,
+            user,
+            Some("该账号通过飞书登录，没有本地密码需要修改。".to_string()),
+        );
+    }
+
+    let Ok(Some(stored_hash)) = db.query_row(
+        "SELECT password_hash FROM users WHERE id = ?",
+        [user.id],
+        |row| row.get::<_, String>(0).map(Some),
+    ) else {
+        return render_password_page(&db, &jar, user, Some("账号不存在".to_string()));
+    };
+    if !verify(&form.current_password, &stored_hash).unwrap_or(false) {
+        return render_password_page(&db, &jar, user, Some("当前密码不正确".to_string()));
+    }
+    if let Some(message) = password_change_error(
+        &user.username,
+        &form.current_password,
+        &form.new_password,
+        &form.confirm_password,
+    ) {
+        return render_password_page(&db, &jar, user, Some(message.to_string()));
+    }
+    let Ok(new_hash) = hash(&form.new_password, DEFAULT_COST) else {
+        return render_password_page(&db, &jar, user, Some("密码加密失败，请稍后再试".to_string()));
+    };
+    if db
+        .execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", rusqlite::params![&new_hash, user.id])
+        .is_err()
+    {
+        return render_password_page(&db, &jar, user, Some("密码更新失败，请稍后再试".to_string()));
+    }
+
+    // A changed password should not leave every other device signed in, but it must
+    // not sign the person who just changed it out of their own session.
+    match current_session_token(&jar) {
+        Some(token) => {
+            let _ = db.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND token <> ?2",
+                rusqlite::params![user.id, token],
+            );
+        }
+        None => {
+            let _ = db.execute("DELETE FROM sessions WHERE user_id = ?1", [user.id]);
+        }
+    }
+
+    redirect_to_notice("/profile/password", "密码已更新，其他登录状态已失效。")
+}
+
 // 飞书 OAuth 处理函数
 async fn feishu_login(State(state): State<AppState>) -> impl IntoResponse {
     let config = &state.feishu_config;
@@ -4697,6 +4867,7 @@ async fn main() {
         .route("/admin/mcp/generate", post(admin_mcp_generate))
         .route("/admin/mcp/regenerate", post(admin_mcp_regenerate))
         .route("/profile/mcp", get(user_mcp_page))
+        .route("/profile/password", get(profile_password_page).post(profile_password_submit))
         .route("/profile/mcp/generate", post(user_mcp_generate))
         .route("/profile/mcp/regenerate", post(user_mcp_regenerate))
         .route("/api/mcp", post(mcp_http_handler))
@@ -4842,6 +5013,67 @@ mod feishu_log_tests {
         assert_eq!(
             feishu_response_status("plain text body"),
             "unparsable body bytes=15"
+        );
+    }
+}
+
+#[cfg(test)]
+mod password_policy_tests {
+    use super::password_change_error;
+
+    #[test]
+    fn a_generated_password_passes_every_rule() {
+        assert_eq!(
+            password_change_error("admin", "old-password-1", "I4o=j0A~@ND~R3vg@yW#&m", "I4o=j0A~@ND~R3vg@yW#&m"),
+            None
+        );
+        assert_eq!(
+            password_change_error("admin", "old-password-1", "Rotate2026!kb", "Rotate2026!kb"),
+            None
+        );
+    }
+
+    #[test]
+    fn typos_and_reuse_are_reported_before_strength() {
+        assert_eq!(
+            password_change_error("admin", "old", "Rotate2026!kb", "Rotate2026!kc"),
+            Some("两次输入的新密码不一致")
+        );
+        assert_eq!(
+            password_change_error("admin", "Rotate2026!kb", "Rotate2026!kb", "Rotate2026!kb"),
+            Some("新密码不能与当前密码相同")
+        );
+    }
+
+    #[test]
+    fn weak_shapes_are_rejected() {
+        assert_eq!(
+            password_change_error("admin", "old", "Ab1!", "Ab1!"),
+            Some("新密码至少 10 位")
+        );
+        assert_eq!(
+            password_change_error("admin", "old", "abcdefghij1", "abcdefghij1"),
+            Some("新密码需要包含大写、小写、数字、符号中的至少三类")
+        );
+    }
+
+    #[test]
+    fn length_counts_characters_not_bytes() {
+        // Eleven CJK characters are 33 bytes; the length rule has passed by then,
+        // so the character classes are what is left to complain about.
+        assert_eq!(
+            password_change_error("admin", "old", "知识库密码修改功能测试", "知识库密码修改功能测试"),
+            Some("新密码需要包含大写、小写、数字、符号中的至少三类")
+        );
+    }
+
+    #[test]
+    fn long_usernames_cannot_be_reused_as_the_password() {
+        // The generated Feishu names are long enough to clear the length and class
+        // rules, so this check has to stand on its own.
+        assert_eq!(
+            password_change_error("feishu_ou_ca614", "old", "FEISHU_OU_CA614", "FEISHU_OU_CA614"),
+            Some("新密码不能与用户名相同")
         );
     }
 }
