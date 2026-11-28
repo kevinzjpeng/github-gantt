@@ -4804,7 +4804,6 @@ async fn main() {
     let port = std::env::var("KB_PORT").unwrap_or_else(|_| "8080".to_string());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await.unwrap();
     println!("Knowledge base running at http://localhost:{}", port);
-    println!("Default admin: username=admin, password=admin123");
     println!("Feishu login: http://localhost:{}/auth/feishu", port);
     axum::serve(listener, app).await.unwrap();
 }
