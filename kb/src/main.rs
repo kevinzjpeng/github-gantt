@@ -1,3 +1,4 @@
+mod ai;
 mod db;
 mod github;
 mod tasks;
@@ -5,6 +6,7 @@ mod tasks;
 use askama::Template;
 use axum::{
     extract::{Form, Multipart, Path, Query, State},
+    http::StatusCode,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
@@ -13,7 +15,7 @@ use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use pulldown_cmark::{html, Parser};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json;
 use std::sync::{Arc, Mutex};
 use tower_http::services::ServeDir;
@@ -2840,17 +2842,32 @@ async fn admin_upload_media(
 struct AdminSettingsTemplate {
     current_user: Option<User>,
     site_title: String,
+    ai_protocol: ai::AiProtocol,
     ai_api_url: String,
-    ai_api_key: String,
+    ai_api_key_configured: bool,
     ai_model: String,
+    ai_classification_prompt: String,
+    ai_timeout_seconds: u64,
+    csrf_token: String,
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SettingsForm {
+    csrf_token: String,
     site_title: String,
+    ai_protocol: Option<String>,
     ai_api_url: Option<String>,
     ai_api_key: Option<String>,
+    clear_ai_api_key: Option<String>,
     ai_model: Option<String>,
+    ai_classification_prompt: Option<String>,
+    ai_timeout_seconds: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminSettingsQuery {
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2859,8 +2876,26 @@ struct BeautifyForm {
     prompt: Option<String>,
 }
 
+fn settings_error_message(error: Option<&str>) -> Option<String> {
+    match error {
+        Some("csrf") => Some("会话校验失败，请重新提交".to_string()),
+        Some("invalid_protocol") => Some("请选择有效的 AI API 协议，设置未保存".to_string()),
+        Some("invalid_timeout") => {
+            Some("AI 超时必须为 5 到 120 之间的整数秒，设置未保存".to_string())
+        }
+        Some("invalid_prompt") => {
+            Some("任务分类提示词不能超过 4000 个字符，设置未保存".to_string())
+        }
+        Some("invalid_url") => {
+            Some("AI API 地址必须为有效的 HTTP 或 HTTPS 地址，设置未保存".to_string())
+        }
+        _ => None,
+    }
+}
+
 async fn admin_settings_page(
     jar: CookieJar,
+    Query(query): Query<AdminSettingsQuery>,
     State(state): State<AppState>,
 ) -> Response {
     let current_user = get_current_user(&jar, &state);
@@ -2870,11 +2905,40 @@ async fn admin_settings_page(
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let site_title = get_setting(&db, "site_title").unwrap_or_else(|| "企业知识库".to_string());
+    let ai_protocol = ai::AiProtocol::parse(
+        &get_setting(&db, "ai_protocol").unwrap_or_else(|| "openai".to_string()),
+    )
+    .unwrap_or_default();
     let ai_api_url = get_setting(&db, "ai_api_url").unwrap_or_default();
-    let ai_api_key = get_setting(&db, "ai_api_key").unwrap_or_default();
+    let ai_api_key_configured = get_setting(&db, "ai_api_key")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
     let ai_model = get_setting(&db, "ai_model").unwrap_or_else(|| "qwen3.7-plus".to_string());
+    let ai_classification_prompt = get_setting(&db, "ai_classification_prompt")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| ai::DEFAULT_CLASSIFICATION_PROMPT.to_string());
+    let ai_timeout_seconds = get_setting(&db, "ai_timeout_seconds")
+        .and_then(|value| ai::parse_timeout_seconds(&value).ok())
+        .unwrap_or(ai::DEFAULT_AI_TIMEOUT_SECONDS);
+    let csrf_token = get_or_create_csrf_token(&db, &jar).unwrap_or_default();
 
-    Html(AdminSettingsTemplate { current_user, site_title, ai_api_url, ai_api_key, ai_model }.render().unwrap()).into_response()
+    Html(
+        AdminSettingsTemplate {
+            current_user,
+            site_title,
+            ai_protocol,
+            ai_api_url,
+            ai_api_key_configured,
+            ai_model,
+            ai_classification_prompt,
+            ai_timeout_seconds,
+            csrf_token,
+            error: settings_error_message(query.error.as_deref()),
+        }
+        .render()
+        .unwrap(),
+    )
+    .into_response()
 }
 
 async fn admin_update_settings(
@@ -2888,16 +2952,61 @@ async fn admin_update_settings(
     }
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = set_setting(&db, "site_title", &form.site_title);
-    if let Some(ref url) = form.ai_api_url {
-        let _ = set_setting(&db, "ai_api_url", url);
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/admin/settings?error=csrf").into_response();
     }
-    if let Some(ref key) = form.ai_api_key {
-        let _ = set_setting(&db, "ai_api_key", key);
+    let protocol = match ai::AiProtocol::parse(form.ai_protocol.as_deref().unwrap_or("openai")) {
+        Ok(protocol) => protocol,
+        Err(_) => return Redirect::to("/admin/settings?error=invalid_protocol").into_response(),
+    };
+    let timeout_value = form
+        .ai_timeout_seconds
+        .unwrap_or_else(|| ai::DEFAULT_AI_TIMEOUT_SECONDS.to_string());
+    let timeout_seconds = match ai::parse_timeout_seconds(&timeout_value) {
+        Ok(seconds) => seconds,
+        Err(_) => return Redirect::to("/admin/settings?error=invalid_timeout").into_response(),
+    };
+    if form
+        .ai_classification_prompt
+        .as_deref()
+        .map(|value| value.chars().count() > 4000)
+        .unwrap_or(false)
+    {
+        return Redirect::to("/admin/settings?error=invalid_prompt").into_response();
     }
-    if let Some(ref model) = form.ai_model {
-        let _ = set_setting(&db, "ai_model", model);
+    if let Some(url) = form.ai_api_url.as_deref() {
+        if !url.trim().is_empty() && ai::validate_api_url(url).is_err() {
+            return Redirect::to("/admin/settings?error=invalid_url").into_response();
+        }
     }
+    let site_title = form.site_title.trim();
+    let site_title = if site_title.is_empty() {
+        "企业知识库"
+    } else {
+        site_title
+    };
+    let _ = set_setting(&db, "site_title", site_title);
+    let _ = set_setting(&db, "ai_protocol", protocol.as_str());
+    if let Some(url) = form.ai_api_url {
+        let _ = set_setting(&db, "ai_api_url", url.trim());
+    }
+    if form.clear_ai_api_key.as_deref() == Some("1") {
+        let _ = db.execute("DELETE FROM settings WHERE key = 'ai_api_key'", []);
+    } else if let Some(key) = form.ai_api_key {
+        if !key.trim().is_empty() {
+            let _ = set_setting(&db, "ai_api_key", key.trim());
+        }
+    }
+    if let Some(model) = form.ai_model {
+        let _ = set_setting(&db, "ai_model", model.trim());
+    }
+    let prompt = form
+        .ai_classification_prompt
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ai::DEFAULT_CLASSIFICATION_PROMPT.to_string());
+    let _ = set_setting(&db, "ai_classification_prompt", &prompt);
+    let _ = set_setting(&db, "ai_timeout_seconds", &timeout_seconds.to_string());
     Redirect::to("/admin/settings").into_response()
 }
 
@@ -3701,6 +3810,14 @@ struct TaskStatusForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct TaskClassificationApplyForm {
+    csrf_token: String,
+    status: String,
+    priority: String,
+    expected_fingerprint: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct TaskCommentForm {
     csrf_token: String,
     content: String,
@@ -3795,6 +3912,8 @@ struct TaskDetailTemplate {
     can_edit_fields: bool,
     can_comment: bool,
     can_delete_task: bool,
+    ai_classification_configured: bool,
+    notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
 }
@@ -3824,12 +3943,20 @@ fn task_error_message(error: Option<&str>) -> Option<String> {
         Some("update_failed") => Some("更新任务失败，请检查标题、日期和负责人".to_string()),
         Some("comment_failed") => Some("评论提交失败，请检查内容长度".to_string()),
         Some("member_failed") => Some("成员保存失败，请选择有效用户".to_string()),
+        Some("classification_changed") => {
+            Some("任务内容已在生成建议后发生变化，请重新生成".to_string())
+        }
+        Some("classification_failed") => Some("AI 分类应用失败，请重试".to_string()),
         _ => None,
     }
 }
 
 fn redirect_to_error(path: &str, code: &str) -> Response {
     Redirect::to(&format!("{}?error={}", path, code)).into_response()
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 fn project_error_message(error: Option<&str>) -> Option<String> {
@@ -4056,10 +4183,11 @@ async fn task_detail_page(
         Ok(Some(task)) => task,
         _ => return redirect_to_error("/tasks", "not_found"),
     };
-    let access = match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
-        Ok(access) => access,
-        Err(_) => return redirect_to_error("/tasks", "permission"),
-    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return redirect_to_error("/tasks", "permission"),
+        };
     if !access.can(tasks::ProjectAction::View) {
         return redirect_to_error("/tasks", "permission");
     }
@@ -4081,23 +4209,27 @@ async fn task_detail_page(
         })
         .unwrap_or_else(|| "未分配".to_string());
 
-    Html(TaskDetailTemplate {
-        current_user,
-        assignee_name,
-        project_name,
-        assignees: tasks::list_user_options(&db).unwrap_or_default(),
-        comments: tasks::list_comments(&db, task_id).unwrap_or_default(),
-        activities: tasks::list_activities(&db, task_id).unwrap_or_default(),
-        can_change_status: tasks::can_update_task_status(&access, task.assignee_id),
-        can_edit_fields: access.can(tasks::ProjectAction::EditTask),
-        can_comment: access.can(tasks::ProjectAction::Comment),
-        can_delete_task: access.can(tasks::ProjectAction::DeleteTask),
-        error: task_error_message(query.error.as_deref()),
-        csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
-        task,
-    }
-    .render()
-    .unwrap())
+    Html(
+        TaskDetailTemplate {
+            current_user,
+            assignee_name,
+            project_name,
+            assignees: tasks::list_user_options(&db).unwrap_or_default(),
+            comments: tasks::list_comments(&db, task_id).unwrap_or_default(),
+            activities: tasks::list_activities(&db, task_id).unwrap_or_default(),
+            can_change_status: tasks::can_update_task_status(&access, task.assignee_id),
+            can_edit_fields: access.can(tasks::ProjectAction::EditTask),
+            can_comment: access.can(tasks::ProjectAction::Comment),
+            can_delete_task: access.can(tasks::ProjectAction::DeleteTask),
+            ai_classification_configured: ai::AiConfig::is_configured(&db),
+            notice: decoded_notice(query.notice.as_deref()),
+            error: task_error_message(query.error.as_deref()),
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+            task,
+        }
+        .render()
+        .unwrap(),
+    )
     .into_response()
 }
 
@@ -4165,6 +4297,111 @@ async fn task_status(
     match tasks::update_task_status(&db, task_id, &form.status, &access) {
         Ok(_) => Redirect::to(&format!("/tasks/{}", task_id)).into_response(),
         Err(_) => redirect_to_error(&format!("/tasks/{}", task_id), "update_failed"),
+    }
+}
+
+async fn task_ai_classify(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+
+    let (task, config) = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+            return json_error(StatusCode::FORBIDDEN, "CSRF 校验失败，请重新打开任务页面");
+        }
+        let task = match tasks::get_task(&db, task_id) {
+            Ok(Some(task)) => task,
+            _ => return json_error(StatusCode::NOT_FOUND, "任务不存在或已被删除"),
+        };
+        let access = match tasks::build_project_access(
+            &db,
+            user.id,
+            task.project_id,
+            user_is_admin(&user),
+        ) {
+            Ok(access) => access,
+            Err(_) => return json_error(StatusCode::FORBIDDEN, "无权限执行该操作"),
+        };
+        if !access.can(tasks::ProjectAction::EditTask) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "只有项目负责人或管理员可以使用 AI 分类",
+            );
+        }
+        let config = match ai::AiConfig::load(&db) {
+            Ok(config) => config,
+            Err(error) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        (task, config)
+    };
+
+    match ai::classify_task(&task, config).await {
+        Ok(classification) => Json(serde_json::json!({
+            "status": classification.status.as_str(),
+            "priority": classification.priority.as_str(),
+            "reason": classification.reason,
+            "expected_fingerprint": tasks::classification_fingerprint(&task),
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error),
+    }
+}
+
+async fn task_ai_classification_apply(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskClassificationApplyForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let path = format!("/tasks/{}", task_id);
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&path, "csrf");
+    }
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/tasks", "not_found"),
+    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return redirect_to_error(&path, "permission"),
+        };
+    if tasks::TaskStatus::parse(&form.status).is_err()
+        || tasks::TaskPriority::parse(&form.priority).is_err()
+    {
+        return redirect_to_error(&path, "invalid");
+    }
+
+    match tasks::apply_task_classification(
+        &db,
+        task_id,
+        &form.status,
+        &form.priority,
+        &form.expected_fingerprint,
+        &access,
+    ) {
+        Ok(updated) => redirect_to_notice(
+            &path,
+            &format!(
+                "已应用 AI 分类建议：{}，优先级{}",
+                updated.status, updated.priority
+            ),
+        ),
+        Err(error) if error == "任务内容已在生成建议后发生变化，请重新生成" => {
+            redirect_to_error(&path, "classification_changed")
+        }
+        Err(error) if error == "无权限编辑任务" => redirect_to_error(&path, "permission"),
+        Err(_) => redirect_to_error(&path, "classification_failed"),
     }
 }
 
@@ -5139,6 +5376,8 @@ async fn main() {
         .route("/tasks/:id", get(task_detail_page))
         .route("/tasks/:id/update", post(task_update))
         .route("/tasks/:id/status", post(task_status))
+        .route("/tasks/:id/classify", post(task_ai_classify))
+        .route("/tasks/:id/classification", post(task_ai_classification_apply))
         .route("/tasks/:id/comment", post(task_comment))
         .route("/tasks/:id/delete", post(task_delete))
         .route("/admin/settings", get(admin_settings_page).post(admin_update_settings))
@@ -5182,64 +5421,20 @@ async fn main() {
                 return Json(serde_json::json!({"error": "未登录"}));
             }
 
-            let (ai_api_url, ai_api_key, ai_model) = {
+            let config = {
                 let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    get_setting(&db, "ai_api_url").unwrap_or_default(),
-                    get_setting(&db, "ai_api_key").unwrap_or_default(),
-                    get_setting(&db, "ai_model").unwrap_or_else(|| "qwen3.7-plus".to_string()),
-                )
+                match ai::AiConfig::load(&db) {
+                    Ok(config) => config,
+                    Err(error) => return Json(serde_json::json!({ "error": error })),
+                }
             };
-
-            if ai_api_url.is_empty() || ai_api_key.is_empty() {
-                return Json(serde_json::json!({
-                    "error": "AI 配置未设置，请在系统设置中配置 AI API"
-                }));
-            }
 
             let prompt = form.prompt.unwrap_or_else(|| "请美化以下 Markdown 文章内容，改善排版、语法和表达，保持原意不变。只返回美化后的 Markdown 内容，不要添加任何解释。".to_string());
             let full_prompt = format!("{}\n\n{}", prompt, form.content);
 
-            let client = reqwest::Client::new();
-            let result = client
-                .post(&ai_api_url)
-                .header("Authorization", format!("Bearer {}", ai_api_key))
-                .header("Content-Type", "application/json")
-                .json(&serde_json::json!({
-                    "model": ai_model,
-                    "messages": [
-                        {"role": "user", "content": full_prompt}
-                    ],
-                    "max_tokens": 4096
-                }))
-                .send()
-                .await;
-
-            match result {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        match resp.json::<serde_json::Value>().await {
-                            Ok(json) => {
-                                let content = json["choices"][0]["message"]["content"]
-                                    .as_str()
-                                    .unwrap_or("");
-                                Json(serde_json::json!({ "content": content }))
-                            }
-                            Err(e) => Json(serde_json::json!({
-                                "error": format!("解析 AI 响应失败: {}", e)
-                            })),
-                        }
-                    } else {
-                        let status = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        Json(serde_json::json!({
-                            "error": format!("AI API 返回错误 {}: {}", status, body)
-                        }))
-                    }
-                }
-                Err(e) => Json(serde_json::json!({
-                    "error": format!("请求 AI API 失败: {}", e)
-                })),
+            match config.complete(None, &full_prompt, 4096).await {
+                Ok(content) => Json(serde_json::json!({ "content": content })),
+                Err(error) => Json(serde_json::json!({ "error": error })),
             }
         }))
         .route("/auth/feishu", get(feishu_login))

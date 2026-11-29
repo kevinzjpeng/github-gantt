@@ -3,6 +3,8 @@
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +141,18 @@ pub struct TaskRecord {
     pub completed_at: Option<String>,
     pub github_url: Option<String>,
     pub github_synced_at: Option<String>,
+}
+
+pub fn classification_fingerprint(task: &TaskRecord) -> String {
+    let mut hasher = DefaultHasher::new();
+    task.id.hash(&mut hasher);
+    task.title.hash(&mut hasher);
+    task.description.hash(&mut hasher);
+    task.status.as_str().hash(&mut hasher);
+    task.priority.as_str().hash(&mut hasher);
+    task.start_date.hash(&mut hasher);
+    task.due_date.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 impl TaskRecord {
@@ -766,6 +780,50 @@ pub fn update_task_status(
             json!({ "from": task.status.as_str(), "to": status.as_str() }),
         )?;
         get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
+    })
+}
+
+pub fn apply_task_classification(
+    conn: &Connection,
+    task_id: i64,
+    status: &str,
+    priority: &str,
+    expected_fingerprint: &str,
+    access: &ProjectAccess,
+) -> Result<TaskRecord, String> {
+    let task = get_task(conn, task_id)?.ok_or_else(|| "Task not found".to_string())?;
+    if task.project_id != access.project_id || !access.can(ProjectAction::EditTask) {
+        return Err("无权限编辑任务".to_string());
+    }
+
+    let status = TaskStatus::parse(status)?;
+    let priority = TaskPriority::parse(priority)?;
+    if classification_fingerprint(&task) != expected_fingerprint {
+        return Err("任务内容已在生成建议后发生变化，请重新生成".to_string());
+    }
+
+    let completed_at = completed_at_for_status(status, task.completed_at);
+    let actor_name = actor_name_for_user(conn, access.user_id)?;
+
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "UPDATE tasks SET status=?1, priority=?2, completed_at=?3, updated_at=CURRENT_TIMESTAMP WHERE id=?4",
+            params![status.as_str(), priority.as_str(), completed_at, task_id],
+        )
+        .map_err(|error| format!("Failed to apply task classification: {}", error))?;
+
+        log_activity(
+            conn,
+            task_id,
+            access.user_id,
+            &actor_name,
+            "classification_updated",
+            json!({
+                "status": { "from": task.status.as_str(), "to": status.as_str() },
+                "priority": { "from": task.priority.as_str(), "to": priority.as_str() }
+            }),
+        )?;
+        get_task(conn, task_id)?.ok_or_else(|| "Classified task could not be loaded".to_string())
     })
 }
 
@@ -1710,6 +1768,63 @@ mod tests {
         let task = update_task_status(&conn, task.id, "todo", &access).unwrap();
         assert_eq!(task.status, TaskStatus::Todo);
         assert_eq!(task.completed_at, None);
+    }
+
+    #[test]
+    fn ai_classification_requires_edit_permission_and_records_the_change() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "classification");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        let owner = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let member = build_project_access(&conn, member_id, project_id, false).unwrap();
+        let task = create_task(&conn, task_input(project_id, Some(member_id)), &owner).unwrap();
+        let fingerprint = classification_fingerprint(&task);
+
+        assert!(
+            apply_task_classification(&conn, task.id, "done", "urgent", &fingerprint, &member,)
+                .is_err()
+        );
+
+        let task =
+            apply_task_classification(&conn, task.id, "done", "urgent", &fingerprint, &owner)
+                .unwrap();
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.priority, TaskPriority::Urgent);
+        assert!(task.completed_at.is_some());
+        let activities = list_activities(&conn, task.id).unwrap();
+        assert_eq!(activities[0].action, "classification_updated");
+        let details: Value = serde_json::from_str(&activities[0].details).unwrap();
+        assert_eq!(details["status"]["from"], "todo");
+        assert_eq!(details["status"]["to"], "done");
+        assert_eq!(details["priority"]["from"], "high");
+        assert_eq!(details["priority"]["to"], "urgent");
+        assert!(details.get("source").is_none());
+    }
+
+    #[test]
+    fn ai_classification_rejects_a_stale_suggestion() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "stale classification");
+        let owner_id = insert_user(&conn, "owner", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let task = create_task(&conn, task_input(project_id, Some(owner_id)), &access).unwrap();
+        let fingerprint = classification_fingerprint(&task);
+        let mut changed_input = task_input(project_id, Some(owner_id));
+        changed_input.title = "changed after the suggestion".to_string();
+        update_task_fields(&conn, task.id, changed_input, &access).unwrap();
+
+        assert!(
+            apply_task_classification(&conn, task.id, "done", "urgent", &fingerprint, &access,)
+                .is_err()
+        );
+        let unchanged = get_task(&conn, task.id).unwrap().unwrap();
+        assert_eq!(unchanged.status, TaskStatus::Todo);
+        assert_eq!(unchanged.priority, TaskPriority::High);
+        assert_eq!(list_activities(&conn, task.id).unwrap().len(), 2);
     }
 
     #[test]
