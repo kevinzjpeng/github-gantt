@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -36,6 +36,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Feishu member backfill failed: {}", error))?,
             4 => ensure_github_schema(&transaction)
                 .map_err(|error| format!("GitHub connector migration failed: {}", error))?,
+            5 => ensure_triage_schema(&transaction)
+                .map_err(|error| format!("AI triage migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -443,6 +445,44 @@ fn ensure_github_schema(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn ensure_triage_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_triage_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'auto')),
+            status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'ok', 'error')),
+            scanned_count INTEGER NOT NULL DEFAULT 0,
+            suggested_count INTEGER NOT NULL DEFAULT 0,
+            unchanged_count INTEGER NOT NULL DEFAULT 0,
+            skipped_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            duration_seconds INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS ai_triage_suggestions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL REFERENCES ai_triage_runs(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL DEFAULT 'classification' CHECK(kind IN ('classification', 'assignment')),
+            suggested_status TEXT NOT NULL CHECK(suggested_status IN ('todo', 'in_progress', 'in_review', 'done', 'cancelled')),
+            suggested_priority TEXT NOT NULL CHECK(suggested_priority IN ('low', 'medium', 'high', 'urgent')),
+            reason TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'applied', 'rejected', 'superseded', 'unchanged')),
+            decided_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            decided_by_name TEXT NOT NULL DEFAULT '',
+            decided_at DATETIME,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_triage_suggestions_run ON ai_triage_suggestions(run_id);
+        CREATE INDEX IF NOT EXISTS idx_ai_triage_suggestions_task_state ON ai_triage_suggestions(task_id, state);
+        CREATE INDEX IF NOT EXISTS idx_ai_triage_suggestions_state_created ON ai_triage_suggestions(state, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_triage_suggestions_one_pending
+            ON ai_triage_suggestions(task_id) WHERE state = 'pending';"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +583,60 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM github_sync_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(runs, 0);
+    }
+
+    #[test]
+    fn triage_upgrade_preserves_tasks_and_enforces_one_pending_suggestion() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('triage')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'keep this task')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 5").unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        let title: String = conn
+            .query_row("SELECT title FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "keep this task");
+        assert!(has_table(&conn, "ai_triage_runs").unwrap());
+        assert!(has_table(&conn, "ai_triage_suggestions").unwrap());
+
+        conn.execute(
+            "INSERT INTO ai_triage_runs (trigger_kind, status) VALUES ('manual', 'ok')",
+            [],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        let insert_suggestion = |state: &str| {
+            conn.execute(
+                "INSERT INTO ai_triage_suggestions (
+                    run_id, task_id, suggested_status, suggested_priority, fingerprint, state
+                 ) VALUES (?1, ?2, 'in_progress', 'high', 'fingerprint', ?3)",
+                params![run_id, task_id, state],
+            )
+        };
+        insert_suggestion("pending").unwrap();
+        assert!(insert_suggestion("pending").is_err());
+        insert_suggestion("unchanged").unwrap();
+        insert_suggestion("rejected").unwrap();
+        assert!(insert_suggestion("pending").is_err());
+        conn.execute(
+            "UPDATE ai_triage_suggestions SET state = 'superseded' WHERE state = 'pending'",
+            [],
+        )
+        .unwrap();
+        insert_suggestion("pending").unwrap();
     }
 
     #[test]
