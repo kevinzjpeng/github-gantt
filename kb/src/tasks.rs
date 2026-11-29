@@ -508,6 +508,7 @@ pub struct TaskFilters {
     pub priority: String,
     pub keyword: String,
     pub overdue: bool,
+    pub unfinished: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -935,6 +936,7 @@ pub fn list_tasks(
                AND (:priority IS NULL OR t.priority = :priority)
                AND (:keyword = '' OR t.title LIKE :keyword_like OR t.description LIKE :keyword_like)
                AND (:overdue = 0 OR (t.due_date IS NOT NULL AND t.due_date < :today AND t.status NOT IN ('done', 'cancelled')))
+               AND (:unfinished = 0 OR t.status NOT IN ('done', 'cancelled'))
              ORDER BY CASE t.priority
                         WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
                         WHEN 'medium' THEN 3 ELSE 4
@@ -955,6 +957,7 @@ pub fn list_tasks(
                 ":keyword": keyword,
                 ":keyword_like": keyword_like,
                 ":overdue": filters.overdue as i64,
+                ":unfinished": filters.unfinished as i64,
                 ":today": today
             },
             map_task_view,
@@ -1939,6 +1942,52 @@ mod tests {
         let tasks = list_tasks(&conn, &TaskFilters::default(), member_id, false).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].project_id, visible_project);
+    }
+
+    #[test]
+    fn unfinished_filter_excludes_done_and_cancelled_and_combines_with_status() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "unfinished");
+        let user_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, user_id, ProjectMemberRole::Owner).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, status) VALUES
+             (?1, 'todo', 'todo'),
+             (?1, 'in progress', 'in_progress'),
+             (?1, 'in review', 'in_review'),
+             (?1, 'done', 'done'),
+             (?1, 'cancelled', 'cancelled')",
+            [project_id],
+        )
+        .unwrap();
+
+        assert_eq!(
+            list_tasks(&conn, &TaskFilters::default(), user_id, false)
+                .unwrap()
+                .len(),
+            5
+        );
+
+        let filters = TaskFilters {
+            unfinished: true,
+            ..TaskFilters::default()
+        };
+        let tasks = list_tasks(&conn, &filters, user_id, false).unwrap();
+        let mut statuses = tasks
+            .iter()
+            .map(|task| task.status.as_str())
+            .collect::<Vec<_>>();
+        statuses.sort_unstable();
+        assert_eq!(statuses, ["in_progress", "in_review", "todo"]);
+
+        let filters = TaskFilters {
+            status: "done".to_string(),
+            unfinished: true,
+            ..TaskFilters::default()
+        };
+        assert!(list_tasks(&conn, &filters, user_id, false)
+            .unwrap()
+            .is_empty());
     }
 
     fn insert_feishu_user(conn: &Connection, username: &str, open_id: &str) -> i64 {

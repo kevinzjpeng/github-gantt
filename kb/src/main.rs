@@ -3771,6 +3771,7 @@ struct TaskListQuery {
     priority: Option<String>,
     q: Option<String>,
     overdue: Option<String>,
+    unfinished: Option<String>,
     view: Option<String>,
     month: Option<String>,
     error: Option<String>,
@@ -3989,6 +3990,7 @@ async fn tasks_page(
         priority: query.priority.unwrap_or_default(),
         keyword: query.q.unwrap_or_default(),
         overdue: query.overdue.as_deref() == Some("1"),
+        unfinished: query.unfinished.as_deref() == Some("1"),
     };
 
     let task_list = tasks::list_tasks(&db, &filters, user.id, is_admin).unwrap_or_default();
