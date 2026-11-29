@@ -2,6 +2,7 @@ mod ai;
 mod db;
 mod github;
 mod tasks;
+mod triage;
 
 use askama::Template;
 use axum::{
@@ -5146,6 +5147,39 @@ async fn github_auto_sync_loop(state: AppState) {
     }
 }
 
+async fn triage_auto_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        ticker.tick().await;
+        let due = {
+            let db = state.db.lock().unwrap_or_else(|error| error.into_inner());
+            let config = triage::TriageConfig::load(&db);
+            let last_run = get_setting(&db, "ai_triage_last_run");
+            triage::auto_due(
+                &config,
+                chrono::Local::now().naive_local(),
+                last_run.as_deref(),
+            )
+        };
+        if !due {
+            continue;
+        }
+
+        let run_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let summary = triage::run(state.db.clone(), triage::TriageTrigger::Auto).await;
+        {
+            let db = state.db.lock().unwrap_or_else(|error| error.into_inner());
+            if let Err(error) = set_setting(&db, "ai_triage_last_run", &run_date) {
+                eprintln!("Failed to record AI triage run date: {}", error);
+            }
+        }
+        eprintln!("Automatic AI triage: {}", summary.message);
+    }
+}
+
 // Backup management
 #[derive(Debug, Clone)]
 struct BackupFile {
@@ -5446,7 +5480,8 @@ async fn main() {
 
     // Synchronization runs off the request path so a slow GitHub answer cannot
     // stall a page render.
-    tokio::spawn(github_auto_sync_loop(state));
+    tokio::spawn(github_auto_sync_loop(state.clone()));
+    tokio::spawn(triage_auto_loop(state));
 
     let port = std::env::var("KB_PORT").unwrap_or_else(|_| "8080".to_string());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await.unwrap();
