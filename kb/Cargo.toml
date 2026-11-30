@@ -29,3 +29,6 @@ image = { version = "0.24", features = ["webp"] }
 chrono = "0.4"
 regex = "1.10"
 base64 = "0.21"
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.8"

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>校准与反馈 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="bg-slate-50 min-h-screen">
+<header class="bg-white border-b sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+        <a href="/tasks" class="text-sm text-slate-500">← 任务管理</a>
+        <h1 class="font-semibold">校准与反馈</h1>
+        <nav class="flex flex-wrap gap-1 text-sm">
+            <a href="/tasks" class="px-3 py-1.5 rounded hover:bg-slate-100">列表</a>
+            <a href="/tasks?view=board" class="px-3 py-1.5 rounded hover:bg-slate-100">看板</a>
+            <a href="/tasks?view=calendar" class="px-3 py-1.5 rounded hover:bg-slate-100">日历</a>
+            <a href="/tasks/intelligence" class="px-3 py-1.5 rounded hover:bg-slate-100">智能分诊</a>
+                        <a href="/projects" class="px-3 py-1.5 rounded hover:bg-slate-100">项目</a>
+        </nav>
+        {% if let Some(user) = current_user %}<span class="ml-auto text-sm text-slate-600">{{ user.display_name }}</span>{% endif %}
+    </div>
+</header>
+<main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+    {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
+    {% if let Some(message) = notice %}<div class="rounded bg-green-50 border border-green-200 text-green-700 px-4 py-3">{{ message }}</div>{% endif %}
+    <section class="bg-white rounded-lg shadow p-5 flex flex-col lg:flex-row lg:items-center gap-4">
+        <div class="flex-1">
+            <h2 class="text-lg font-semibold">AI 建议 → 人工决定 → 完成结果</h2>
+            <p class="text-sm text-slate-600 mt-1">指标按当前账号可见项目统计。本周为自然周（周一至周日）；历史显示最近 8 个有记录的周。完成、取消和重新打开任务都会自动回写结果；历史周的结果列按当前状态实时更新。</p>
+        </div>
+        {% if let Some(user) = current_user %}{% if user.role == "admin" %}
+        <form action="/tasks/calibration/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-5 py-2.5 bg-indigo-600 text-white rounded whitespace-nowrap">立即运行每日分类</button></form>
+        {% endif %}{% endif %}
+    </section>
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="bg-white rounded-lg shadow p-4"><p class="text-sm text-slate-500">本周采纳率</p><p class="text-2xl font-bold text-indigo-700">{{ view.current.adoption_percent }}</p><p class="text-xs text-slate-500 mt-1">采纳 {{ view.current.accepted }} / 已审核 {{ view.current.reviewed }}</p></div>
+        <div class="bg-white rounded-lg shadow p-4"><p class="text-sm text-slate-500">原样采纳率</p><p class="text-2xl font-bold text-indigo-700">{{ view.current.accuracy_percent }}</p><p class="text-xs text-slate-500 mt-1">采纳 {{ view.current.accepted }} / 使用建议 {{ view.current.accepted + view.current.modified }}</p></div>
+        <div class="bg-white rounded-lg shadow p-4"><p class="text-sm text-slate-500">采纳后完成率</p><p class="text-2xl font-bold text-indigo-700">{{ view.current.success_percent }}</p><p class="text-xs text-slate-500 mt-1">完成 {{ view.current.done }} / 已终结 {{ view.current.done + view.current.cancelled }}</p></div>
+        <div class="bg-white rounded-lg shadow p-4"><p class="text-sm text-slate-500">决定分布</p><p class="text-lg font-bold mt-2">采纳 {{ view.current.accepted }} · 改派/调整 {{ view.current.modified }} · 拒绝 {{ view.current.rejected }}</p><p class="text-xs text-slate-500 mt-1">仍开放 {{ view.current.open }} 项</p></div>
+    </section>
+    <p class="text-xs text-slate-500 -mt-3">原样采纳率 = 采纳 /（采纳 + 修改），只衡量被使用建议是否原样接受，不等于模型事实准确率。完成率仅统计采纳建议，分母为完成 + 取消。</p>
+    <section class="bg-white rounded-lg shadow p-5">
+        <h2 class="text-lg font-semibold mb-3">待审核的每日分类建议</h2>
+        {% if view.pending.is_empty() %}<p class="text-sm text-slate-500">暂无待审核建议。管理员可运行每日分类生成队列。</p>{% endif %}
+        <div class="space-y-3">
+            {% for item in view.pending %}
+            <article class="border rounded p-4">
+                <div class="flex flex-wrap justify-between gap-2">
+                    <div><a href="/tasks/{{ item.task_id }}" class="font-medium text-indigo-700">{{ item.title }}</a><p class="text-xs text-slate-500 mt-1">{{ item.project_name }} · 建议 #{{ item.id }} · {{ item.created_at }}</p></div>
+                    <div class="text-sm"><span class="text-slate-500">当前</span> {{ item.current_status }} / {{ item.current_priority }} <span class="mx-1">→</span> <span class="font-semibold text-indigo-700">{{ item.suggested_status }} / {{ item.suggested_priority }}</span></div>
+                </div>
+                <p class="text-sm text-slate-600 mt-2">{{ item.reason }}</p>
+                {% if item.stale %}<p class="text-xs text-amber-700 mt-2">任务内容已变化：只能忽略旧建议，或重新运行分类。</p>{% endif %}
+                {% if item.can_edit %}
+                <div class="mt-3 flex flex-wrap items-end gap-2">
+                    {% if !item.stale %}
+                    <form action="/tasks/triage/{{ item.id }}/review" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="decision" value="accepted"><button class="px-3 py-2 bg-green-600 text-white rounded text-sm">采纳建议</button></form>
+                    {% endif %}
+                    <form action="/tasks/triage/{{ item.id }}/review" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="decision" value="rejected"><button class="px-3 py-2 bg-slate-200 rounded text-sm">忽略</button></form>
+                    {% if !item.stale %}
+                    <form action="/tasks/triage/{{ item.id }}/review" method="post" class="flex flex-wrap gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="decision" value="modified"><select name="final_status" class="border rounded p-2 text-sm"><option value="todo">待办</option><option value="in_progress">进行中</option><option value="in_review">待验收</option><option value="done">已完成</option><option value="cancelled">已取消</option></select><select name="final_priority" class="border rounded p-2 text-sm"><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="urgent">紧急</option></select><button class="px-3 py-2 bg-indigo-600 text-white rounded text-sm">调整并采纳</button></form>
+                    {% endif %}
+                </div>
+                {% else %}<p class="text-xs text-slate-500 mt-3">仅管理员或项目负责人可处理分类建议。</p>{% endif %}
+            </article>
+            {% endfor %}
+        </div>
+    </section>
+    <section class="bg-white rounded-lg shadow p-5">
+        <h2 class="text-lg font-semibold">当前负载均衡</h2>
+        <p class="text-sm text-slate-500 mt-1">按可见项目成员统计；未完成任务权重：紧急 5、高 3、中 2、低 1。极差 = 最大加权负载 − 最小加权负载；变异系数 = 标准差 / 平均值，越低越均衡。</p>
+        <div class="grid grid-cols-2 gap-3 my-4 max-w-md"><div class="bg-slate-50 rounded p-3"><p class="text-xs text-slate-500">负载极差</p><p class="text-xl font-bold">{{ view.workload.spread }}</p></div><div class="bg-slate-50 rounded p-3"><p class="text-xs text-slate-500">变异系数</p><p class="text-xl font-bold">{{ view.workload.coefficient_percent }}</p></div></div>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3 text-left">成员</th><th class="p-3 text-left">未完成任务</th><th class="p-3 text-left">加权负载</th></tr></thead><tbody>{% for row in view.workload.rows %}<tr class="border-t"><td class="p-3">{{ row.display_name }}</td><td class="p-3">{{ row.open_tasks }}</td><td class="p-3 font-semibold">{{ row.weighted_load }}</td></tr>{% endfor %}{% if view.workload.rows.is_empty() %}<tr><td colspan="3" class="p-6 text-center text-slate-500">暂无可见成员负载。</td></tr>{% endif %}</tbody></table></div>
+    </section>
+    <section class="bg-white rounded-lg shadow p-5">
+        <h2 class="text-lg font-semibold mb-3">最近 8 周校准记录</h2>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3 text-left">周起始</th><th class="p-3 text-left">已审核</th><th class="p-3 text-left">采纳率</th><th class="p-3 text-left">原样采纳率</th><th class="p-3 text-left">完成率</th><th class="p-3 text-left">完成 / 取消 / 开放</th></tr></thead><tbody>{% for week in view.weeks %}<tr class="border-t"><td class="p-3">{{ week.week_start }}</td><td class="p-3">{{ week.metrics.reviewed }}</td><td class="p-3">{{ week.metrics.adoption_percent }}</td><td class="p-3">{{ week.metrics.accuracy_percent }}</td><td class="p-3">{{ week.metrics.success_percent }}</td><td class="p-3">{{ week.metrics.done }} / {{ week.metrics.cancelled }} / {{ week.metrics.open }}</td></tr>{% endfor %}{% if view.weeks.is_empty() %}<tr><td colspan="6" class="p-6 text-center text-slate-500">暂无反馈记录。</td></tr>{% endif %}</tbody></table></div>
+    </section>
+    <section class="bg-white rounded-lg shadow p-5">
+        <h2 class="text-lg font-semibold mb-3">最近反馈流水</h2>
+        <div class="space-y-2">{% for event in view.events %}<article class="border-b pb-3 text-sm"><div class="flex flex-wrap gap-2"><span class="font-medium">#{{ event.id }} · {{ event.source_type }}</span><a href="/tasks/{{ event.task_id }}" class="text-indigo-700">{{ event.task_title }}</a><span class="text-slate-500">{{ event.decided_by_name }} · {{ event.decided_at }}</span></div><p class="text-slate-600 mt-1">建议：{% if let Some(priority) = event.suggested_priority %}{{ priority }}{% else %}{{ event.suggested_assignee }}{% endif %} → 决定：{{ event.decision }} → 最终：{% if let Some(priority) = event.final_priority %}{{ priority }}{% else %}{{ event.final_assignee }}{% endif %} → 结果：{{ event.outcome }}{% if let Some(completed_at) = event.completed_at %}（{{ completed_at }}）{% endif %}</p></article>{% endfor %}{% if view.events.is_empty() %}<p class="text-sm text-slate-500">暂无人工反馈。</p>{% endif %}</div>
+    </section>
+</main>
+</body>
+</html>

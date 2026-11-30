@@ -80,6 +80,24 @@ pub fn validate_api_url(value: &str) -> Result<(), String> {
 }
 
 impl AiConfig {
+    pub fn from_profile(
+        protocol: AiProtocol,
+        api_url: String,
+        api_key: String,
+        model: String,
+        timeout_seconds: u64,
+        prompt: String,
+    ) -> Self {
+        Self {
+            protocol,
+            api_url,
+            api_key,
+            model,
+            timeout_seconds,
+            classification_prompt: prompt,
+        }
+    }
+
     pub fn load(db: &Connection) -> Result<Self, String> {
         let protocol = AiProtocol::parse(
             &get_setting(db, "ai_protocol").unwrap_or_else(|| "openai".to_string()),
@@ -119,6 +137,21 @@ impl AiConfig {
             timeout_seconds,
             classification_prompt,
         })
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.classification_prompt
+    }
+
+    pub fn cache_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.protocol.as_str(),
+            self.api_url,
+            self.model,
+            self.timeout_seconds,
+            self.classification_prompt
+        )
     }
 
     pub fn is_configured(db: &Connection) -> bool {

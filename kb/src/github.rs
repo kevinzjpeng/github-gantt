@@ -212,9 +212,11 @@ fn trim_to_none(value: &str) -> Option<String> {
 /// GitHub answers with RFC 3339 while SQLite stores bare UTC seconds, so both
 /// sides of the conflict rule need one comparable representation.
 pub fn github_time_to_sql(raw: &str) -> Option<String> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|time| time.with_timezone(&Utc).format(SQLITE_TIME_FORMAT).to_string())
+    DateTime::parse_from_rfc3339(raw.trim()).ok().map(|time| {
+        time.with_timezone(&Utc)
+            .format(SQLITE_TIME_FORMAT)
+            .to_string()
+    })
 }
 
 pub fn github_date(raw: Option<&str>) -> Option<String> {
@@ -227,7 +229,11 @@ pub fn github_date(raw: Option<&str>) -> Option<String> {
 pub fn seconds_since(raw: &str) -> Option<i64> {
     NaiveDateTime::parse_from_str(raw.trim(), SQLITE_TIME_FORMAT)
         .ok()
-        .map(|started| Utc::now().signed_duration_since(started.and_utc()).num_seconds())
+        .map(|started| {
+            Utc::now()
+                .signed_duration_since(started.and_utc())
+                .num_seconds()
+        })
 }
 
 pub fn minutes_since(raw: &str) -> Option<i64> {
@@ -274,7 +280,11 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
             return Err("只有本机测试地址可以用 http，线上连接器必须用 https://".to_string());
         }
     }
-    if rest.is_empty() || rest.contains(char::is_whitespace) || value.contains('?') || value.contains('#') {
+    if rest.is_empty()
+        || rest.contains(char::is_whitespace)
+        || value.contains('?')
+        || value.contains('#')
+    {
         return Err("GitHub API 地址格式不正确".to_string());
     }
     Ok(value.to_string())
@@ -369,7 +379,13 @@ fn label_words(labels: &[GitHubLabel]) -> Vec<String> {
                 .name
                 .to_lowercase()
                 .chars()
-                .map(|character| if character.is_ascii_alphanumeric() { character } else { ' ' })
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character
+                    } else {
+                        ' '
+                    }
+                })
                 .collect();
             normalized
                 .split_whitespace()
@@ -414,7 +430,10 @@ fn author_login(issue: &GitHubIssue) -> String {
 /// GitHub owns the text and the knowledge base owns the local dates, so the
 /// synced description keeps the issue body plus its labels for search.
 pub fn issue_description(issue: &GitHubIssue) -> String {
-    let body = truncate_chars(issue.body.as_deref().unwrap_or("").trim(), MAX_DESCRIPTION_CHARS);
+    let body = truncate_chars(
+        issue.body.as_deref().unwrap_or("").trim(),
+        MAX_DESCRIPTION_CHARS,
+    );
     let names: Vec<&str> = issue
         .labels
         .iter()
@@ -429,13 +448,43 @@ pub fn issue_description(issue: &GitHubIssue) -> String {
     truncate_chars(&description, MAX_DESCRIPTION_CHARS + 200)
 }
 
+pub fn normalize_github_login(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let login = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let valid_chars = login
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    let valid_edges = login
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphanumeric())
+        && login
+            .chars()
+            .last()
+            .is_some_and(|character| character.is_ascii_alphanumeric());
+    if login.is_empty() || login.len() > 39 || !valid_chars || !valid_edges || login.contains("--")
+    {
+        return Err("GitHub 账号格式不正确".to_string());
+    }
+    Ok(Some(login.to_string()))
+}
+
 fn resolve_login(conn: &Connection, login: &str) -> Result<Option<i64>, String> {
     conn.query_row(
         "SELECT id FROM users
-         WHERE lower(username) = lower(?1)
+         WHERE lower(COALESCE(github_login, '')) = lower(?1)
+            OR lower(username) = lower(?1)
             OR lower(COALESCE(en_name, '')) = lower(?1)
             OR lower(display_name) = lower(?1)
-         ORDER BY CASE WHEN lower(username) = lower(?1) THEN 0 ELSE 1 END, id
+         ORDER BY CASE
+                    WHEN lower(COALESCE(github_login, '')) = lower(?1) THEN 0
+                    WHEN lower(username) = lower(?1) THEN 1
+                    ELSE 2
+                  END,
+                  id
          LIMIT 1",
         [login],
         |row| row.get::<_, i64>(0),
@@ -456,7 +505,11 @@ fn is_project_member(conn: &Connection, project_id: i64, user_id: i64) -> Result
 }
 
 /// Only assign a synced task to somebody who can actually see the project.
-fn assignee_for_issue(conn: &Connection, project_id: i64, issue: &GitHubIssue) -> Result<Option<i64>, String> {
+fn assignee_for_issue(
+    conn: &Connection,
+    project_id: i64,
+    issue: &GitHubIssue,
+) -> Result<Option<i64>, String> {
     let Some(login) = first_assignee_login(issue) else {
         return Ok(None);
     };
@@ -470,7 +523,12 @@ fn assignee_for_issue(conn: &Connection, project_id: i64, issue: &GitHubIssue) -
     }
 }
 
-fn log_sync_activity(conn: &Connection, task_id: i64, action: &str, details: Value) -> Result<(), String> {
+fn log_sync_activity(
+    conn: &Connection,
+    task_id: i64,
+    action: &str,
+    details: Value,
+) -> Result<(), String> {
     conn.execute(
         "INSERT INTO task_activities (task_id, actor_id, actor_name, action, details) VALUES (?1, NULL, ?2, ?3, ?4)",
         params![task_id, BOT_NAME, action, details.to_string()],
@@ -484,7 +542,11 @@ fn log_sync_activity(conn: &Connection, task_id: i64, action: &str, details: Val
 /// Conflict rule: GitHub overwrites a task only when the issue changed after the
 /// last sync *and* after the local edit, so dragging a card on the board survives
 /// the next scheduled run. `start_date`, `due_date` and the project stay local.
-pub fn upsert_issue(conn: &Connection, plan: &SyncPlan, issue: &GitHubIssue) -> Result<UpsertOutcome, String> {
+pub fn upsert_issue(
+    conn: &Connection,
+    plan: &SyncPlan,
+    issue: &GitHubIssue,
+) -> Result<UpsertOutcome, String> {
     if is_pull_request(issue) {
         return Ok(UpsertOutcome::Ignored);
     }
@@ -504,7 +566,7 @@ pub fn upsert_issue(conn: &Connection, plan: &SyncPlan, issue: &GitHubIssue) -> 
 
     let existing = conn
         .query_row(
-            "SELECT id, updated_at, github_updated_at FROM tasks
+            "SELECT id, updated_at, github_updated_at, assignee_id FROM tasks
              WHERE github_repo_id = ?1 AND github_issue_number = ?2",
             params![plan.repo_id, issue.number],
             |row| {
@@ -512,91 +574,137 @@ pub fn upsert_issue(conn: &Connection, plan: &SyncPlan, issue: &GitHubIssue) -> 
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| format!("Failed to look up synced task: {}", error))?;
 
-    let Some((task_id, local_updated_at, seen)) = existing else {
+    conn.execute_batch("SAVEPOINT github_issue_upsert")
+        .map_err(|error| format!("Failed to start issue update: {}", error))?;
+    let result = (|| -> Result<UpsertOutcome, String> {
+        let Some((task_id, local_updated_at, seen, existing_assignee)) = existing else {
+            let assignee_id = assignee_for_issue(conn, plan.project_id, issue)?;
+            let author = author_login(issue);
+            let created_by_id = resolve_login(conn, &author)?;
+            conn.execute(
+                "INSERT INTO tasks (
+                    project_id, title, description, status, priority, assignee_id,
+                    start_date, due_date, created_by_id, created_by_name, completed_at,
+                    source, github_repo_id, github_issue_number, github_issue_url,
+                    github_updated_at, github_synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, 'github', ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    plan.project_id,
+                    title,
+                    description,
+                    status.as_str(),
+                    priority.as_str(),
+                    assignee_id,
+                    created_by_id,
+                    truncate_chars(&author, 100),
+                    completed_at,
+                    plan.repo_id,
+                    issue.number,
+                    issue.html_url,
+                    issue_updated_at,
+                    synced_at
+                ],
+            )
+            .map_err(|error| format!("Failed to import issue {}: {}", issue.number, error))?;
+
+            let task_id = conn.last_insert_rowid();
+            log_sync_activity(
+                conn,
+                task_id,
+                "github_imported",
+                json!({ "issue": issue.number, "repo": plan.full_name, "status": status.as_str() }),
+            )?;
+            return Ok(UpsertOutcome::Created);
+        };
+
+        if let (Some(issue_updated_at), Some(seen)) = (&issue_updated_at, &seen) {
+            if issue_updated_at <= seen {
+                if existing_assignee.is_none() {
+                    if let Some(mapped) = assignee_for_issue(conn, plan.project_id, issue)? {
+                        conn.execute(
+                            "UPDATE tasks SET assignee_id=?1, updated_at=CURRENT_TIMESTAMP
+                             WHERE id=?2 AND assignee_id IS NULL",
+                            params![mapped, task_id],
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "Failed to backfill issue {} assignee: {}",
+                                issue.number, error
+                            )
+                        })?;
+                        log_sync_activity(
+                            conn,
+                            task_id,
+                            "github_assigned",
+                            json!({
+                                "issue": issue.number,
+                                "repo": plan.full_name,
+                                "assignee_id": mapped
+                            }),
+                        )?;
+                        return Ok(UpsertOutcome::Updated);
+                    }
+                }
+                return Ok(UpsertOutcome::Unchanged);
+            }
+            if let Some(local_updated_at) = &local_updated_at {
+                if local_updated_at > issue_updated_at {
+                    return Ok(UpsertOutcome::LocalNewer);
+                }
+            }
+        }
+
         let assignee_id = assignee_for_issue(conn, plan.project_id, issue)?;
-        let author = author_login(issue);
-        let created_by_id = resolve_login(conn, &author)?;
         conn.execute(
-            "INSERT INTO tasks (
-                project_id, title, description, status, priority, assignee_id,
-                start_date, due_date, created_by_id, created_by_name, completed_at,
-                source, github_repo_id, github_issue_number, github_issue_url,
-                github_updated_at, github_synced_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, 'github', ?10, ?11, ?12, ?13, ?14)",
+            "UPDATE tasks SET title=?1, description=?2, status=?3, priority=?4, assignee_id=?5,
+             completed_at=?6, github_issue_url=?7, github_updated_at=?8, github_synced_at=?9,
+             updated_at=CURRENT_TIMESTAMP
+             WHERE id=?10",
             params![
-                plan.project_id,
                 title,
                 description,
                 status.as_str(),
                 priority.as_str(),
                 assignee_id,
-                created_by_id,
-                truncate_chars(&author, 100),
                 completed_at,
-                plan.repo_id,
-                issue.number,
                 issue.html_url,
                 issue_updated_at,
-                synced_at
+                synced_at,
+                task_id
             ],
         )
-        .map_err(|error| format!("Failed to import issue {}: {}", issue.number, error))?;
+        .map_err(|error| format!("Failed to refresh issue {}: {}", issue.number, error))?;
 
-        let task_id = conn.last_insert_rowid();
+        crate::feedback::sync_task_outcome(conn, task_id)?;
         log_sync_activity(
             conn,
             task_id,
-            "github_imported",
+            "github_synced",
             json!({ "issue": issue.number, "repo": plan.full_name, "status": status.as_str() }),
         )?;
-        return Ok(UpsertOutcome::Created);
-    };
-
-    if let (Some(issue_updated_at), Some(seen)) = (&issue_updated_at, &seen) {
-        if issue_updated_at <= seen {
-            return Ok(UpsertOutcome::Unchanged);
+        Ok(UpsertOutcome::Updated)
+    })();
+    match result {
+        Ok(outcome) => {
+            conn.execute_batch("RELEASE github_issue_upsert")
+                .map_err(|error| format!("Failed to commit issue update: {}", error))?;
+            Ok(outcome)
         }
-        if let Some(local_updated_at) = &local_updated_at {
-            if local_updated_at > issue_updated_at {
-                return Ok(UpsertOutcome::LocalNewer);
-            }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO github_issue_upsert; RELEASE github_issue_upsert")
+                .map_err(|rollback_error| {
+                    format!("{}; rollback failed: {}", error, rollback_error)
+                })?;
+            Err(error)
         }
     }
-
-    let assignee_id = assignee_for_issue(conn, plan.project_id, issue)?;
-    conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, status=?3, priority=?4, assignee_id=?5,
-         completed_at=?6, github_issue_url=?7, github_updated_at=?8, github_synced_at=?9,
-         updated_at=CURRENT_TIMESTAMP
-         WHERE id=?10",
-        params![
-            title,
-            description,
-            status.as_str(),
-            priority.as_str(),
-            assignee_id,
-            completed_at,
-            issue.html_url,
-            issue_updated_at,
-            synced_at,
-            task_id
-        ],
-    )
-    .map_err(|error| format!("Failed to refresh issue {}: {}", issue.number, error))?;
-
-    log_sync_activity(
-        conn,
-        task_id,
-        "github_synced",
-        json!({ "issue": issue.number, "repo": plan.full_name, "status": status.as_str() }),
-    )?;
-    Ok(UpsertOutcome::Updated)
 }
 
 fn id_exists(conn: &Connection, table: &str, id: i64) -> Result<bool, String> {
@@ -621,7 +729,12 @@ fn name_taken(conn: &Connection, name: &str) -> Result<bool, String> {
     Ok(value != 0)
 }
 
-pub fn add_connector(conn: &Connection, name: &str, base_url: &str, token: &str) -> Result<i64, String> {
+pub fn add_connector(
+    conn: &Connection,
+    name: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<i64, String> {
     let name = name.trim();
     let characters = name.chars().count();
     if characters == 0 || characters > 50 {
@@ -643,7 +756,11 @@ pub fn add_connector(conn: &Connection, name: &str, base_url: &str, token: &str)
 }
 
 /// Blank submissions keep the stored token; the field is write-only in the UI.
-pub fn update_connector_token(conn: &Connection, connector_id: i64, token: &str) -> Result<bool, String> {
+pub fn update_connector_token(
+    conn: &Connection,
+    connector_id: i64,
+    token: &str,
+) -> Result<bool, String> {
     let token = token.trim();
     if token.is_empty() {
         return Ok(false);
@@ -657,7 +774,11 @@ pub fn update_connector_token(conn: &Connection, connector_id: i64, token: &str)
     Ok(true)
 }
 
-pub fn set_connector_enabled(conn: &Connection, connector_id: i64, enabled: bool) -> Result<(), String> {
+pub fn set_connector_enabled(
+    conn: &Connection,
+    connector_id: i64,
+    enabled: bool,
+) -> Result<(), String> {
     conn.execute(
         "UPDATE github_connectors SET enabled = ?2 WHERE id = ?1",
         params![connector_id, enabled as i64],
@@ -667,8 +788,11 @@ pub fn set_connector_enabled(conn: &Connection, connector_id: i64, enabled: bool
 }
 
 pub fn delete_connector(conn: &Connection, connector_id: i64) -> Result<(), String> {
-    conn.execute("DELETE FROM github_connectors WHERE id = ?1", [connector_id])
-        .map_err(|error| format!("Failed to delete connector: {}", error))?;
+    conn.execute(
+        "DELETE FROM github_connectors WHERE id = ?1",
+        [connector_id],
+    )
+    .map_err(|error| format!("Failed to delete connector: {}", error))?;
     Ok(())
 }
 
@@ -690,7 +814,10 @@ pub fn record_connector_check(
 
 /// Disabled connectors still answer a connection test, so an administrator can fix
 /// a token before switching synchronization back on.
-pub fn connector_credential(conn: &Connection, connector_id: i64) -> Result<Option<Credential>, String> {
+pub fn connector_credential(
+    conn: &Connection,
+    connector_id: i64,
+) -> Result<Option<Credential>, String> {
     conn.query_row(
         "SELECT base_url, token FROM github_connectors WHERE id = ?1",
         [connector_id],
@@ -871,7 +998,13 @@ pub fn project_sync_plans(conn: &Connection, project_id: i64) -> Result<Vec<Sync
     read_plan(conn, "AND r.project_id = ?1", Some(project_id))
 }
 
-pub fn record_run(conn: &Connection, repo_id: i64, trigger: &str, started_at: &str, summary: &SyncSummary) -> Result<(), String> {
+pub fn record_run(
+    conn: &Connection,
+    repo_id: i64,
+    trigger: &str,
+    started_at: &str,
+    summary: &SyncSummary,
+) -> Result<(), String> {
     let status = if summary.succeeded() { "ok" } else { "error" };
     let message = truncate_chars(&summary.message(), 500);
 
@@ -1008,11 +1141,16 @@ async fn describe_error(response: reqwest::Response) -> String {
 
 /// `GET /user` proves the token works and shows which login will appear in issue
 /// assignee lists. An empty token is legal, but only reads public repositories.
-pub async fn verify_credential(client: &reqwest::Client, credential: &Credential) -> Result<String, String> {
+pub async fn verify_credential(
+    client: &reqwest::Client,
+    credential: &Credential,
+) -> Result<String, String> {
     if trim_to_none(&credential.token).is_none() {
         let url = format!("{}/rate_limit", credential.api_base);
         return match request(client, &url, None).send().await {
-            Ok(response) if response.status().is_success() => Ok("匿名（只读公开仓库）".to_string()),
+            Ok(response) if response.status().is_success() => {
+                Ok("匿名（只读公开仓库）".to_string())
+            }
             Ok(response) => Err(describe_error(response).await),
             Err(error) => Err(format!("无法连接 GitHub API：{}", error)),
         };
@@ -1036,9 +1174,15 @@ pub async fn verify_credential(client: &reqwest::Client, credential: &Credential
     }
 }
 
-pub async fn fetch_issues(client: &reqwest::Client, plan: &SyncPlan) -> Result<(Vec<GitHubIssue>, bool), String> {
+pub async fn fetch_issues(
+    client: &reqwest::Client,
+    plan: &SyncPlan,
+) -> Result<(Vec<GitHubIssue>, bool), String> {
     let mut issues = Vec::new();
-    let url = format!("{}/repos/{}/issues", plan.credential.api_base, plan.full_name);
+    let url = format!(
+        "{}/repos/{}/issues",
+        plan.credential.api_base, plan.full_name
+    );
 
     for page in 1..=MAX_PAGES {
         let mut builder = request(client, &url, Some(&plan.credential.token)).query(&[
@@ -1058,13 +1202,19 @@ pub async fn fetch_issues(client: &reqwest::Client, plan: &SyncPlan) -> Result<(
             .map_err(|error| format!("无法连接 GitHub API：{}", error))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(format!("仓库 {} 不存在，或令牌没有读取权限", plan.full_name));
+            return Err(format!(
+                "仓库 {} 不存在，或令牌没有读取权限",
+                plan.full_name
+            ));
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err("令牌无效或已过期".to_string());
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            return Err(format!("被 GitHub 限流或权限不足：{}", describe_error(response).await));
+            return Err(format!(
+                "被 GitHub 限流或权限不足：{}",
+                describe_error(response).await
+            ));
         }
         if !status.is_success() {
             return Err(describe_error(response).await);
@@ -1110,8 +1260,11 @@ mod tests {
     fn connection() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         db::initialize(&mut conn).unwrap();
-        conn.execute("UPDATE users SET username = 'kevinzjpeng' WHERE role = 'admin'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE users SET username = 'kevinzjpeng' WHERE role = 'admin'",
+            [],
+        )
+        .unwrap();
         conn
     }
 
@@ -1208,7 +1361,9 @@ mod tests {
         assert!(!list_connectors(&conn).unwrap()[0].has_token);
 
         assert!(!update_connector_token(&conn, connector_id, "").unwrap());
-        assert!(update_connector_token(&conn, connector_id, "tok_abcdefghijklmnopqrstuvwxyz").is_ok());
+        assert!(
+            update_connector_token(&conn, connector_id, "tok_abcdefghijklmnopqrstuvwxyz").is_ok()
+        );
         let connector = list_connectors(&conn).unwrap().remove(0);
         assert!(connector.has_token);
         assert_eq!(connector.token_mask, "tok••••xyz");
@@ -1220,7 +1375,13 @@ mod tests {
         assert!(connector.last_error.is_none());
         assert!(connector.last_checked_at.is_some());
 
-        record_connector_check(&conn, connector_id, None, Some("HTTP 401 · Bad credentials")).unwrap();
+        record_connector_check(
+            &conn,
+            connector_id,
+            None,
+            Some("HTTP 401 · Bad credentials"),
+        )
+        .unwrap();
         let connector = &list_connectors(&conn).unwrap()[0];
         assert_eq!(
             connector.last_error.as_deref(),
@@ -1248,7 +1409,10 @@ mod tests {
         closed["assignees"] = Value::Array(vec![]);
         let closed = issue(closed);
         assert_eq!(map_status(&closed), TaskStatus::Done);
-        assert_eq!(github_date(closed.closed_at.as_deref()).as_deref(), Some("2026-11-05"));
+        assert_eq!(
+            github_date(closed.closed_at.as_deref()).as_deref(),
+            Some("2026-11-05")
+        );
 
         let mut abandoned = closed.clone();
         abandoned.state_reason = Some("not_planned".to_string());
@@ -1259,7 +1423,11 @@ mod tests {
             "labels": [{ "name": "Priority: P0" }]
         }));
         assert_eq!(map_priority(&urgent.labels), TaskPriority::Urgent);
-        assert_eq!(map_status(&urgent), TaskStatus::Todo, "no assignee means todo");
+        assert_eq!(
+            map_status(&urgent),
+            TaskStatus::Todo,
+            "no assignee means todo"
+        );
 
         let plain = issue(json!({
             "number": 6, "title": "t", "state": "open", "updated_at": "2026-11-01T00:00:00Z",
@@ -1293,7 +1461,12 @@ mod tests {
         let conn = connection();
         let plan = seeded_plan(&conn);
 
-        let created = upsert_issue(&conn, &plan, &issue(sample_issue(11, "2026-11-01T00:00:00Z"))).unwrap();
+        let created = upsert_issue(
+            &conn,
+            &plan,
+            &issue(sample_issue(11, "2026-11-01T00:00:00Z")),
+        )
+        .unwrap();
         assert_eq!(created, UpsertOutcome::Created);
         let (task_id, title, status, _) = task_row(&conn, 11);
         assert_eq!(title, "键盘无法识别");
@@ -1305,7 +1478,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            upsert_issue(&conn, &plan, &issue(sample_issue(11, "2026-11-01T00:00:00Z"))).unwrap(),
+            upsert_issue(
+                &conn,
+                &plan,
+                &issue(sample_issue(11, "2026-11-01T00:00:00Z"))
+            )
+            .unwrap(),
             UpsertOutcome::Unchanged,
             "an issue that did not move since the watermark is skipped"
         );
@@ -1316,7 +1494,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            upsert_issue(&conn, &plan, &issue(sample_issue(11, "2026-11-05T00:00:00Z"))).unwrap(),
+            upsert_issue(
+                &conn,
+                &plan,
+                &issue(sample_issue(11, "2026-11-05T00:00:00Z"))
+            )
+            .unwrap(),
             UpsertOutcome::LocalNewer
         );
         let (_, title, status, due_date) = task_row(&conn, 11);
@@ -1325,14 +1508,23 @@ mod tests {
         assert_eq!(due_date.as_deref(), Some("2026-12-31"));
 
         assert_eq!(
-            upsert_issue(&conn, &plan, &issue(sample_issue(11, "2026-11-20T00:00:00Z"))).unwrap(),
+            upsert_issue(
+                &conn,
+                &plan,
+                &issue(sample_issue(11, "2026-11-20T00:00:00Z"))
+            )
+            .unwrap(),
             UpsertOutcome::Updated,
             "once GitHub moves past the local edit it wins again"
         );
         let (_, title, status, due_date) = task_row(&conn, 11);
         assert_eq!(title, "键盘无法识别");
         assert_eq!(status, "in_progress");
-        assert_eq!(due_date.as_deref(), Some("2026-12-31"), "planning dates stay local");
+        assert_eq!(
+            due_date.as_deref(),
+            Some("2026-12-31"),
+            "planning dates stay local"
+        );
 
         let activities: i64 = conn
             .query_row(
@@ -1344,9 +1536,71 @@ mod tests {
         assert_eq!(activities, 2, "import plus one refresh");
 
         let tasks: i64 = conn
-            .query_row("SELECT COUNT(*) FROM tasks WHERE github_repo_id = ?1", [plan.repo_id], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE github_repo_id = ?1",
+                [plan.repo_id],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(tasks, 1, "re-syncing must not duplicate the task");
+    }
+
+    #[test]
+    fn failed_github_refresh_rolls_back_task_outcome_and_activity() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        upsert_issue(
+            &conn,
+            &plan,
+            &issue(sample_issue(13, "2026-11-01T00:00:00Z")),
+        )
+        .unwrap();
+        let (task_id, _, _, _) = task_row(&conn, 13);
+        conn.execute(
+            "UPDATE tasks SET updated_at='2026-11-01 00:00:00', github_synced_at='2026-11-01 00:00:00' WHERE id=?1",
+            [task_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_feedback_events (source_type,source_id,task_id,suggested_priority,decision,final_priority) VALUES ('issue',1,?1,'high','accepted','high')",
+            [task_id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_github_activity BEFORE INSERT ON task_activities
+             WHEN NEW.action='github_synced' BEGIN SELECT RAISE(ABORT,'forced activity failure'); END;",
+        )
+        .unwrap();
+        let mut closed = sample_issue(13, "2026-11-02T00:00:00Z");
+        closed["state"] = Value::String("closed".to_string());
+        closed["closed_at"] = Value::String("2026-11-02T00:00:00Z".to_string());
+        assert!(upsert_issue(&conn, &plan, &issue(closed)).is_err());
+        let (status, completed_at, synced_at): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status,completed_at,github_synced_at FROM tasks WHERE id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "in_progress");
+        assert_eq!(completed_at, None);
+        assert_eq!(synced_at.as_deref(), Some("2026-11-01 00:00:00"));
+        let outcome: String = conn
+            .query_row(
+                "SELECT outcome FROM ai_feedback_events WHERE task_id=?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "open");
+        let activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_activities WHERE task_id=?1 AND action='github_synced'",
+                [task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(activities, 0);
     }
 
     #[test]
@@ -1440,7 +1694,11 @@ mod tests {
         mine["assignees"] = json!([{ "login": "KEVINZJPENG" }]);
         upsert_issue(&conn, &plan, &issue(mine)).unwrap();
         let admin_id: i64 = conn
-            .query_row("SELECT id FROM users WHERE username = 'kevinzjpeng'", [], |row| row.get(0))
+            .query_row(
+                "SELECT id FROM users WHERE username = 'kevinzjpeng'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         let assigned: Option<i64> = conn
             .query_row(
@@ -1449,7 +1707,11 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(assigned, Some(admin_id), "login matching is case insensitive");
+        assert_eq!(
+            assigned,
+            Some(admin_id),
+            "login matching is case insensitive"
+        );
 
         let mut theirs = sample_issue(41, "2026-11-01T00:00:00Z");
         theirs["assignees"] = json!([{ "login": "outsider" }]);
@@ -1475,17 +1737,149 @@ mod tests {
     }
 
     #[test]
+    fn github_login_validation_accepts_handles_and_rejects_invalid_forms() {
+        assert_eq!(
+            normalize_github_login(" TSTC123 ").unwrap(),
+            Some("TSTC123".to_string())
+        );
+        assert_eq!(
+            normalize_github_login("@mila-gh").unwrap(),
+            Some("mila-gh".to_string())
+        );
+        assert_eq!(normalize_github_login("").unwrap(), None);
+        assert!(normalize_github_login("mila_gh").is_err());
+        assert!(normalize_github_login("-mila").is_err());
+        assert!(normalize_github_login("mila-").is_err());
+        assert!(normalize_github_login("mila--gh").is_err());
+        assert!(normalize_github_login("https://github.com/TSTC123").is_err());
+        assert!(normalize_github_login(&"a".repeat(40)).is_err());
+    }
+
+    fn add_project_member(conn: &Connection, project_id: i64, user_id: i64) {
+        conn.execute(
+            "INSERT INTO project_members (project_id, user_id, role) VALUES (?1, ?2, 'member')",
+            params![project_id, user_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_github_login_takes_precedence_over_names() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role)
+             VALUES ('feishu_decoy', 'x', 'TSTC123', 'editor')",
+            [],
+        )
+        .unwrap();
+        let decoy_id = conn.last_insert_rowid();
+        add_project_member(&conn, plan.project_id, decoy_id);
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, github_login)
+             VALUES ('feishu_ou_mila', 'x', '谭林', 'editor', 'TSTC123')",
+            [],
+        )
+        .unwrap();
+        let mila_id = conn.last_insert_rowid();
+        add_project_member(&conn, plan.project_id, mila_id);
+
+        let mut assigned_issue = sample_issue(42, "2026-11-01T00:00:00Z");
+        assigned_issue["assignees"] = json!([{ "login": "tstc123" }]);
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(assigned_issue)).unwrap(),
+            UpsertOutcome::Created
+        );
+
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 42",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assigned, Some(mila_id), "the explicit mapping must win");
+        assert_ne!(assigned, Some(decoy_id));
+    }
+
+    #[test]
+    fn unchanged_issue_backfills_assignee_after_mapping_exists() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        let mut unassigned = sample_issue(43, "2026-11-01T00:00:00Z");
+        unassigned["assignees"] = json!([]);
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(unassigned)).unwrap(),
+            UpsertOutcome::Created
+        );
+
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, github_login)
+             VALUES ('feishu_ou_mila', 'x', '谭林', 'editor', 'TSTC123')",
+            [],
+        )
+        .unwrap();
+        let mila_id = conn.last_insert_rowid();
+        add_project_member(&conn, plan.project_id, mila_id);
+
+        let mut mapped = sample_issue(43, "2026-11-01T00:00:00Z");
+        mapped["assignees"] = json!([{ "login": "TSTC123" }]);
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(mapped)).unwrap(),
+            UpsertOutcome::Updated
+        );
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 43",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assigned, Some(mila_id));
+
+        let activity: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_activities
+                 WHERE task_id=(SELECT id FROM tasks WHERE github_issue_number=43)
+                   AND action='github_assigned'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(activity, 1);
+
+        let mut again = sample_issue(43, "2026-11-01T00:00:00Z");
+        again["assignees"] = json!([{ "login": "TSTC123" }]);
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(again)).unwrap(),
+            UpsertOutcome::Unchanged,
+            "the backfill must run only once"
+        );
+    }
+
+    #[test]
     fn watched_repositories_validate_links_and_run_history() {
         let conn = connection();
         let plan = seeded_plan(&conn);
         let connector_id = conn
-            .query_row("SELECT id FROM github_connectors WHERE name = 'test'", [], |row| row.get(0))
+            .query_row(
+                "SELECT id FROM github_connectors WHERE name = 'test'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
 
         assert!(add_repo(&conn, 999, plan.project_id, "acme/other", "").is_err());
         assert!(add_repo(&conn, connector_id, 999, "acme/other", "").is_err());
         assert!(add_repo(&conn, connector_id, plan.project_id, "bad name", "").is_err());
-        let repo_id = add_repo(&conn, connector_id, plan.project_id, "https://github.com/acme/other", "bug, P1").unwrap();
+        let repo_id = add_repo(
+            &conn,
+            connector_id,
+            plan.project_id,
+            "https://github.com/acme/other",
+            "bug, P1",
+        )
+        .unwrap();
         assert!(add_repo(&conn, connector_id, plan.project_id, "acme/other", "").is_err());
 
         let repos = list_repos(&conn, Some(plan.project_id)).unwrap();
@@ -1509,10 +1903,20 @@ mod tests {
         assert_eq!(runs[0].updated_count, 1);
         assert_eq!(runs[0].ignored_count, 1);
         assert!(runs[0].message.contains("新增 1"));
-        assert_eq!(list_repos(&conn, None).unwrap()[0].last_result, runs[0].message);
+        assert_eq!(
+            list_repos(&conn, None).unwrap()[0].last_result,
+            runs[0].message
+        );
         assert!(list_repos(&conn, None).unwrap()[0].last_synced_at.is_some());
 
-        record_run(&conn, repo_id, "auto", &sql_now(), &SyncSummary::failed("令牌无效".to_string())).unwrap();
+        record_run(
+            &conn,
+            repo_id,
+            "auto",
+            &sql_now(),
+            &SyncSummary::failed("令牌无效".to_string()),
+        )
+        .unwrap();
         let runs = list_runs(&conn, 10).unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].status, "error");
@@ -1524,7 +1928,10 @@ mod tests {
     fn disabled_connectors_stop_producing_sync_plans() {
         let conn = connection();
         let plan = seeded_plan(&conn);
-        assert_eq!(sync_plan(&conn, plan.repo_id).unwrap().unwrap().repo_id, plan.repo_id);
+        assert_eq!(
+            sync_plan(&conn, plan.repo_id).unwrap().unwrap().repo_id,
+            plan.repo_id
+        );
         assert_eq!(list_sync_plans(&conn).unwrap().len(), 1);
 
         set_repo_enabled(&conn, plan.repo_id, false).unwrap();
@@ -1552,7 +1959,9 @@ mod tests {
         summary.truncated = true;
         summary.created = MAX_ISSUES_PER_SYNC;
         assert!(summary.succeeded());
-        assert!(summary.message().contains(&format!("只取最近 {} 条", MAX_ISSUES_PER_SYNC)));
+        assert!(summary
+            .message()
+            .contains(&format!("只取最近 {} 条", MAX_ISSUES_PER_SYNC)));
 
         let failed = SyncSummary::failed("仓库不存在，或令牌没有读取权限".to_string());
         assert!(!failed.succeeded());
@@ -1591,9 +2000,30 @@ mod tests {
         let other_project = conn.last_insert_rowid();
         let other_repo = add_repo(&conn, 1, other_project, "acme/other", "").unwrap();
 
-        record_run(&conn, plan.repo_id, "manual", &sql_now(), &SyncSummary::default()).unwrap();
-        record_run(&conn, other_repo, "auto", &sql_now(), &SyncSummary::failed("令牌无效".to_string())).unwrap();
-        record_run(&conn, plan.repo_id, "auto", &sql_now(), &SyncSummary::default()).unwrap();
+        record_run(
+            &conn,
+            plan.repo_id,
+            "manual",
+            &sql_now(),
+            &SyncSummary::default(),
+        )
+        .unwrap();
+        record_run(
+            &conn,
+            other_repo,
+            "auto",
+            &sql_now(),
+            &SyncSummary::failed("令牌无效".to_string()),
+        )
+        .unwrap();
+        record_run(
+            &conn,
+            plan.repo_id,
+            "auto",
+            &sql_now(),
+            &SyncSummary::default(),
+        )
+        .unwrap();
 
         let runs = list_project_runs(&conn, plan.project_id, 2).unwrap();
         assert_eq!(runs.len(), 2);
@@ -1612,10 +2042,22 @@ mod tests {
         let plan = seeded_plan(&conn);
         // A short manual round can finish before a long auto round that started earlier,
         // so the auto row gets the higher id while being the older run.
-        record_run(&conn, plan.repo_id, "manual", "2026-01-01 09:00:00", &SyncSummary::default())
-            .unwrap();
-        record_run(&conn, plan.repo_id, "auto", "2026-01-01 08:00:00", &SyncSummary::default())
-            .unwrap();
+        record_run(
+            &conn,
+            plan.repo_id,
+            "manual",
+            "2026-01-01 09:00:00",
+            &SyncSummary::default(),
+        )
+        .unwrap();
+        record_run(
+            &conn,
+            plan.repo_id,
+            "auto",
+            "2026-01-01 08:00:00",
+            &SyncSummary::default(),
+        )
+        .unwrap();
 
         let runs = list_project_runs(&conn, plan.project_id, 5).unwrap();
         assert_eq!(runs[0].trigger_kind, "manual", "newest start time first");
@@ -1641,7 +2083,13 @@ mod tests {
     #[test]
     fn connector_credentials_stay_server_side() {
         let conn = connection();
-        let connector_id = add_connector(&conn, "private", DEFAULT_BASE_URL, "tok_abcdefghijklmnopqrstuvwxyz").unwrap();
+        let connector_id = add_connector(
+            &conn,
+            "private",
+            DEFAULT_BASE_URL,
+            "tok_abcdefghijklmnopqrstuvwxyz",
+        )
+        .unwrap();
         let credential = connector_credential(&conn, connector_id).unwrap().unwrap();
         assert_eq!(credential.api_base, DEFAULT_BASE_URL);
         assert_eq!(credential.token, "tok_abcdefghijklmnopqrstuvwxyz");

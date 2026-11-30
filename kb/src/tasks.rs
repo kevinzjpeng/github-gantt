@@ -4,8 +4,8 @@ use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectMemberRole {
@@ -370,10 +370,7 @@ pub fn ensure_project_owner(
 
 /// Mirrors the Feishu directory into project membership.
 /// Existing rows keep their role so a hand-promoted owner is never demoted.
-pub fn add_feishu_members(
-    conn: &Connection,
-    project_id: Option<i64>,
-) -> Result<usize, String> {
+pub fn add_feishu_members(conn: &Connection, project_id: Option<i64>) -> Result<usize, String> {
     conn.execute(
         "INSERT INTO project_members (project_id, user_id, role)
          SELECT p.id, u.id, 'member'
@@ -497,7 +494,20 @@ pub struct TaskView {
     pub due_date: Option<String>,
     pub overdue: bool,
     pub can_update: bool,
+    pub can_edit: bool,
     pub github_url: Option<String>,
+}
+
+impl TaskView {
+    pub fn assignee_id_value(&self) -> String {
+        self.assignee_id
+            .map(|assignee_id| assignee_id.to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn due_date_value(&self) -> String {
+        self.due_date.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -509,6 +519,49 @@ pub struct TaskFilters {
     pub keyword: String,
     pub overdue: bool,
     pub unfinished: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskSummary {
+    pub total: i64,
+    pub unfinished: i64,
+    pub todo: i64,
+    pub in_progress: i64,
+    pub in_review: i64,
+    pub done: i64,
+    pub cancelled: i64,
+    pub overdue: i64,
+    pub urgent: i64,
+    pub high: i64,
+    pub high_priority: i64,
+}
+
+pub fn summarize_tasks(tasks: &[TaskView]) -> TaskSummary {
+    let mut summary = TaskSummary::default();
+    for task in tasks {
+        summary.total += 1;
+        match task.status {
+            TaskStatus::Todo => summary.todo += 1,
+            TaskStatus::InProgress => summary.in_progress += 1,
+            TaskStatus::InReview => summary.in_review += 1,
+            TaskStatus::Done => summary.done += 1,
+            TaskStatus::Cancelled => summary.cancelled += 1,
+        }
+        if !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            summary.unfinished += 1;
+        }
+        if task.overdue {
+            summary.overdue += 1;
+        }
+        match task.priority {
+            TaskPriority::Urgent => summary.urgent += 1,
+            TaskPriority::High => summary.high += 1,
+            TaskPriority::Medium | TaskPriority::Low => {}
+        }
+    }
+    summary.high_priority = summary.urgent + summary.high;
+    summary
 }
 
 #[derive(Debug, Clone)]
@@ -603,7 +656,7 @@ fn completed_at_for_status(status: TaskStatus, existing: Option<String>) -> Opti
     Some(existing.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string()))
 }
 
-fn log_activity(
+pub(crate) fn log_activity(
     conn: &Connection,
     task_id: i64,
     actor_id: i64,
@@ -744,6 +797,7 @@ pub fn update_task_fields(
             "updated",
             Value::Object(changes),
         )?;
+        crate::feedback::sync_task_outcome(conn, task_id)?;
         get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
     })
 }
@@ -780,6 +834,7 @@ pub fn update_task_status(
             "status_changed",
             json!({ "from": task.status.as_str(), "to": status.as_str() }),
         )?;
+        crate::feedback::sync_task_outcome(conn, task_id)?;
         get_task(conn, task_id)?.ok_or_else(|| "Updated task could not be loaded".to_string())
     })
 }
@@ -824,6 +879,7 @@ pub fn apply_task_classification(
                 "priority": { "from": task.priority.as_str(), "to": priority.as_str() }
             }),
         )?;
+        crate::feedback::sync_task_outcome(conn, task_id)?;
         get_task(conn, task_id)?.ok_or_else(|| "Classified task could not be loaded".to_string())
     })
 }
@@ -922,6 +978,12 @@ pub fn list_tasks(
                           AND pm_owner.user_id = :user_id
                           AND pm_owner.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_update,
+                    CASE WHEN :include_admin = 1 OR EXISTS (
+                        SELECT 1 FROM project_members pm_editor
+                        WHERE pm_editor.project_id = t.project_id
+                          AND pm_editor.user_id = :user_id
+                          AND pm_editor.role = 'owner'
+                    ) THEN 1 ELSE 0 END AS can_edit,
                     t.github_issue_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
@@ -937,6 +999,7 @@ pub fn list_tasks(
                AND (:keyword = '' OR t.title LIKE :keyword_like OR t.description LIKE :keyword_like)
                AND (:overdue = 0 OR (t.due_date IS NOT NULL AND t.due_date < :today AND t.status NOT IN ('done', 'cancelled')))
                AND (:unfinished = 0 OR t.status NOT IN ('done', 'cancelled'))
+               AND (:source != 'github' OR t.github_issue_url IS NOT NULL)
              ORDER BY CASE t.priority
                         WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
                         WHEN 'medium' THEN 3 ELSE 4
@@ -958,6 +1021,7 @@ pub fn list_tasks(
                 ":keyword_like": keyword_like,
                 ":overdue": filters.overdue as i64,
                 ":unfinished": filters.unfinished as i64,
+                ":source": filters.source,
                 ":today": today
             },
             map_task_view,
@@ -989,11 +1053,15 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         priority,
         assignee_id: row.get(6)?,
         assignee_name: row.get(7)?,
-        overdue: due_date.as_deref().unwrap_or_default() < today.as_str()
+        overdue: due_date
+            .as_deref()
+            .map(|date| date < today.as_str())
+            .unwrap_or(false)
             && !matches!(status, TaskStatus::Done | TaskStatus::Cancelled),
         due_date,
         can_update: row.get::<_, i64>(9)? != 0,
-        github_url: row.get(10)?,
+        can_edit: row.get::<_, i64>(10)? != 0,
+        github_url: row.get(11)?,
     })
 }
 
@@ -1013,6 +1081,12 @@ pub fn list_project_tasks(
                           AND pm_owner.user_id = ?2
                           AND pm_owner.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_update,
+                    CASE WHEN ?3 = 1 OR EXISTS (
+                        SELECT 1 FROM project_members pm_editor
+                        WHERE pm_editor.project_id = t.project_id
+                          AND pm_editor.user_id = ?2
+                          AND pm_editor.role = 'owner'
+                    ) THEN 1 ELSE 0 END AS can_edit,
                     t.github_issue_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
@@ -1229,7 +1303,11 @@ pub fn project_directory(
         .map_err(|error| format!("Failed to read project directory: {}", error))
 }
 
-pub fn set_project_archived(conn: &Connection, project_id: i64, archived: bool) -> Result<(), String> {
+pub fn set_project_archived(
+    conn: &Connection,
+    project_id: i64,
+    archived: bool,
+) -> Result<(), String> {
     let changed = conn
         .execute(
             "UPDATE projects
@@ -1244,7 +1322,8 @@ pub fn set_project_archived(conn: &Connection, project_id: i64, archived: bool) 
     Ok(())
 }
 
-pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {    conn.query_row(
+pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<ProjectOption>, String> {
+    conn.query_row(
         "SELECT id, name FROM projects WHERE id = ?1",
         [project_id],
         |row| {
@@ -1562,10 +1641,18 @@ mod tests {
         assert!(get_task(&conn, task_id).unwrap().is_none());
 
         let comments: i64 = conn
-            .query_row("SELECT COUNT(*) FROM task_comments WHERE task_id = ?1", [task_id], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM task_comments WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
             .unwrap();
         let activities: i64 = conn
-            .query_row("SELECT COUNT(*) FROM task_activities WHERE task_id = ?1", [task_id], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM task_activities WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(comments, 0);
         assert_eq!(activities, 0);
@@ -1590,13 +1677,20 @@ mod tests {
         assert!(!project_directory(&conn, member_id, false, false).unwrap()[0].can_manage);
 
         set_project_archived(&conn, project_id, true).unwrap();
-        assert!(project_directory(&conn, owner_id, false, false).unwrap().is_empty());
+        assert!(project_directory(&conn, owner_id, false, false)
+            .unwrap()
+            .is_empty());
         let shown = project_directory(&conn, owner_id, false, true).unwrap();
         assert_eq!(shown.len(), 1);
         assert!(shown[0].archived);
 
         set_project_archived(&conn, project_id, false).unwrap();
-        assert_eq!(project_directory(&conn, owner_id, false, false).unwrap().len(), 1);
+        assert_eq!(
+            project_directory(&conn, owner_id, false, false)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(set_project_archived(&conn, 999, true).is_err());
     }
 
@@ -1945,6 +2039,67 @@ mod tests {
     }
 
     #[test]
+    fn github_source_filter_returns_only_issues_in_priority_order() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "github overview");
+        let user_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, user_id, ProjectMemberRole::Owner).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, priority, github_issue_url) VALUES
+             (?1, 'local urgent', 'urgent', NULL),
+             (?1, 'github low', 'low', 'https://github.com/example/repo/issues/1'),
+             (?1, 'github urgent', 'urgent', 'https://github.com/example/repo/issues/2'),
+             (?1, 'github high', 'high', 'https://github.com/example/repo/issues/3')",
+            [project_id],
+        )
+        .unwrap();
+
+        let filters = TaskFilters {
+            source: "github".to_string(),
+            ..TaskFilters::default()
+        };
+        let tasks = list_tasks(&conn, &filters, user_id, false).unwrap();
+        let titles = tasks
+            .iter()
+            .map(|task| task.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["github urgent", "github high", "github low"]);
+        assert!(tasks.iter().all(|task| task.github_url.is_some()));
+    }
+
+    #[test]
+    fn task_summary_counts_status_priority_and_overdue_work() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "summary overview");
+        let user_id = insert_user(&conn, "worker", "user");
+        add_project_member(&conn, project_id, user_id, ProjectMemberRole::Owner).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, status, priority, due_date) VALUES
+             (?1, 'todo', 'todo', 'urgent', '2020-01-01'),
+             (?1, 'progress', 'in_progress', 'high', NULL),
+             (?1, 'review', 'in_review', 'medium', NULL),
+             (?1, 'done', 'done', 'urgent', '2020-01-01'),
+             (?1, 'cancelled', 'cancelled', 'high', '2020-01-01')",
+            [project_id],
+        )
+        .unwrap();
+
+        let tasks = list_tasks(&conn, &TaskFilters::default(), user_id, false).unwrap();
+        let summary = summarize_tasks(&tasks);
+        assert_eq!(summary.total, 5);
+        assert_eq!(summary.unfinished, 3);
+        assert_eq!(summary.todo, 1);
+        assert_eq!(summary.in_progress, 1);
+        assert_eq!(summary.in_review, 1);
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.cancelled, 1);
+        assert_eq!(summary.overdue, 1);
+        assert_eq!(summary.urgent, 2);
+        assert_eq!(summary.high, 2);
+        assert_eq!(summary.high_priority, 4);
+    }
+
+    #[test]
     fn unfinished_filter_excludes_done_and_cancelled_and_combines_with_status() {
         let conn = initialized_conn();
         let project_id = insert_project(&conn, "unfinished");
@@ -2016,7 +2171,10 @@ mod tests {
         let added = add_feishu_members(&conn, None).unwrap();
         assert_eq!(added, 2);
         assert_eq!(list_project_members(&conn, second).unwrap().len(), 2);
-        assert_eq!(project_member_role(&conn, second, local_only).unwrap(), None);
+        assert_eq!(
+            project_member_role(&conn, second, local_only).unwrap(),
+            None
+        );
 
         add_project_member(&conn, first, feishu_a, ProjectMemberRole::Owner).unwrap();
         assert_eq!(add_feishu_members(&conn, None).unwrap(), 0);
@@ -2026,7 +2184,9 @@ mod tests {
         );
 
         remove_project_member(&conn, first, feishu_b).unwrap();
-        assert!(project_member_role(&conn, first, feishu_b).unwrap().is_none());
+        assert!(project_member_role(&conn, first, feishu_b)
+            .unwrap()
+            .is_none());
         assert_eq!(add_feishu_members(&conn, None).unwrap(), 1);
         assert_eq!(
             project_member_role(&conn, first, feishu_b).unwrap(),

@@ -125,6 +125,7 @@ impl TriageTrigger {
 #[derive(Debug, Clone, Default)]
 pub struct TriageSummary {
     pub run_id: i64,
+    pub report_date: String,
     pub scanned_count: usize,
     pub suggested_count: usize,
     pub unchanged_count: usize,
@@ -158,11 +159,27 @@ pub struct TriageRun {
 static RUN_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub async fn run(db: Arc<StdMutex<Connection>>, trigger: TriageTrigger) -> TriageSummary {
+    run_inner(db, trigger, None).await
+}
+
+pub async fn run_for_date(
+    db: Arc<StdMutex<Connection>>,
+    trigger: TriageTrigger,
+    report_date: &str,
+) -> TriageSummary {
+    run_inner(db, trigger, Some(report_date.to_string())).await
+}
+
+async fn run_inner(
+    db: Arc<StdMutex<Connection>>,
+    trigger: TriageTrigger,
+    report_date: Option<String>,
+) -> TriageSummary {
     let _run_guard = RUN_LOCK.lock().await;
     let started = Instant::now();
     let run_id = {
         let conn = db.lock().unwrap_or_else(|error| error.into_inner());
-        match start_run(&conn, trigger) {
+        match start_run(&conn, trigger, report_date.as_deref()) {
             Ok(run_id) => run_id,
             Err(error) => {
                 return TriageSummary {
@@ -183,6 +200,7 @@ pub async fn run(db: Arc<StdMutex<Connection>>, trigger: TriageTrigger) -> Triag
         Err(error) => {
             let summary = TriageSummary {
                 run_id,
+                report_date: report_date.clone().unwrap_or_default(),
                 status: "error".to_string(),
                 message: error,
                 ..TriageSummary::default()
@@ -235,6 +253,7 @@ pub async fn run(db: Arc<StdMutex<Connection>>, trigger: TriageTrigger) -> Triag
 
     let mut summary = TriageSummary {
         run_id,
+        report_date: report_date.unwrap_or_default(),
         scanned_count,
         unchanged_count,
         skipped_count,
@@ -384,7 +403,7 @@ fn reviewed_fingerprints(conn: &Connection) -> Result<HashMap<i64, String>, Stri
              JOIN (
                  SELECT task_id, MAX(id) AS latest_id
                  FROM ai_triage_suggestions
-                 WHERE state IN ('pending', 'applied', 'unchanged')
+                 WHERE state IN ('pending', 'applied', 'rejected', 'unchanged')
                  GROUP BY task_id
              ) latest ON latest.latest_id = s.id",
         )
@@ -431,10 +450,14 @@ fn insert_suggestion(
     .map_err(|error| format!("Failed to save AI triage suggestion: {}", error))
 }
 
-fn start_run(conn: &Connection, trigger: TriageTrigger) -> Result<i64, String> {
+fn start_run(
+    conn: &Connection,
+    trigger: TriageTrigger,
+    report_date: Option<&str>,
+) -> Result<i64, String> {
     conn.execute(
-        "INSERT INTO ai_triage_runs (trigger_kind, status) VALUES (?1, 'running')",
-        [trigger.as_str()],
+        "INSERT INTO ai_triage_runs (trigger_kind, status, report_date) VALUES (?1, 'running', ?2)",
+        params![trigger.as_str(), report_date],
     )
     .map_err(|error| format!("Failed to start AI triage run: {}", error))?;
     Ok(conn.last_insert_rowid())
@@ -589,7 +612,8 @@ mod tests {
         assert_eq!(first.unchanged_count, 1);
         assert_eq!(first.error_count, 0);
 
-        let second = run(db.clone(), TriageTrigger::Auto).await;
+        let second = run_for_date(db.clone(), TriageTrigger::Auto, "2026-11-30").await;
+        assert_eq!(second.report_date, "2026-11-30");
         assert_eq!(second.status, "ok", "{}", second.message);
         assert_eq!(second.scanned_count, 2);
         assert_eq!(second.suggested_count, 0);
@@ -597,6 +621,14 @@ mod tests {
         assert_eq!(second.error_count, 0);
 
         let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+        let stored_report_date: String = conn
+            .query_row(
+                "SELECT report_date FROM ai_triage_runs WHERE id = ?1",
+                [second.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_report_date, "2026-11-30");
         let pending: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM ai_triage_suggestions WHERE state = 'pending'",

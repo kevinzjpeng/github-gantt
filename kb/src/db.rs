@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 6;
+const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -38,6 +38,18 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("GitHub connector migration failed: {}", error))?,
             5 => ensure_triage_schema(&transaction)
                 .map_err(|error| format!("AI triage migration failed: {}", error))?,
+            6 => ensure_issue_intelligence_schema(&transaction)
+                .map_err(|error| format!("Issue intelligence migration failed: {}", error))?,
+            7 => ensure_developer_matching_schema(&transaction)
+                .map_err(|error| format!("Developer matching migration failed: {}", error))?,
+            8 => ensure_feedback_schema(&transaction)
+                .map_err(|error| format!("Feedback migration failed: {}", error))?,
+            9 => ensure_feishu_report_schema(&transaction)
+                .map_err(|error| format!("Feishu report migration failed: {}", error))?,
+            10 => ensure_team_schema(&transaction)
+                .map_err(|error| format!("Team migration failed: {}", error))?,
+            11 => ensure_user_github_login_schema(&transaction)
+                .map_err(|error| format!("GitHub login migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -483,6 +495,199 @@ fn ensure_triage_schema(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn ensure_issue_intelligence_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_providers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            protocol TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic')),
+            api_url TEXT NOT NULL,
+            secret_ref TEXT NOT NULL DEFAULT '',
+            secret_cipher TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL,
+            timeout_seconds INTEGER NOT NULL DEFAULT 30,
+            prompt TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_providers_one_default
+            ON ai_providers(is_default) WHERE is_default = 1;
+        CREATE TABLE IF NOT EXISTS github_issue_context (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            repo_id INTEGER REFERENCES github_repos(id) ON DELETE SET NULL,
+            issue_number INTEGER NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            captured_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS ai_analysis_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            triggered_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'ok', 'error')),
+            scanned_count INTEGER NOT NULL DEFAULT 0,
+            analyzed_count INTEGER NOT NULL DEFAULT 0,
+            duplicate_count INTEGER NOT NULL DEFAULT 0,
+            stale_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            duration_seconds INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS ai_issue_analyses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_id INTEGER NOT NULL REFERENCES ai_analysis_reports(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            provider_id INTEGER REFERENCES ai_providers(id) ON DELETE SET NULL,
+            action TEXT NOT NULL CHECK(action IN ('fix_now', 'needs_repro', 'needs_info', 'duplicate', 'likely_fixed', 'close_as_stale', 'backlog', 'feature_candidate')),
+            severity REAL NOT NULL DEFAULT 0,
+            impact_scope REAL NOT NULL DEFAULT 0,
+            urgency REAL NOT NULL DEFAULT 0,
+            regression REAL NOT NULL DEFAULT 0,
+            user_reach REAL NOT NULL DEFAULT 0,
+            workaround_penalty REAL NOT NULL DEFAULT 0,
+            confidence REAL NOT NULL DEFAULT 0,
+            score INTEGER NOT NULL DEFAULT 0,
+            suggested_priority TEXT NOT NULL CHECK(suggested_priority IN ('low', 'medium', 'high', 'urgent')),
+            reason TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            fingerprint TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'reviewed', 'dismissed')),
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(report_id, task_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_issue_analyses_report ON ai_issue_analyses(report_id, score DESC);
+        CREATE INDEX IF NOT EXISTS idx_issue_analyses_task ON ai_issue_analyses(task_id, id DESC);
+        CREATE TABLE IF NOT EXISTS ai_issue_clusters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_id INTEGER NOT NULL REFERENCES ai_analysis_reports(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('duplicate', 'release_blocker', 'stale')),
+            title TEXT NOT NULL,
+            score REAL NOT NULL DEFAULT 0,
+            task_ids_json TEXT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_issue_clusters_report ON ai_issue_clusters(report_id, kind);"
+    )
+}
+
+fn ensure_developer_matching_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS developer_profiles (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            skills_json TEXT NOT NULL DEFAULT '[]',
+            weekly_capacity_hours INTEGER NOT NULL DEFAULT 20 CHECK(weekly_capacity_hours BETWEEN 0 AND 80),
+            wip_limit INTEGER NOT NULL DEFAULT 3 CHECK(wip_limit BETWEEN 0 AND 20),
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS assignment_suggestions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            analysis_id INTEGER NOT NULL REFERENCES ai_issue_analyses(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            rank INTEGER NOT NULL CHECK(rank BETWEEN 1 AND 3),
+            score REAL NOT NULL DEFAULT 0,
+            skill_fit REAL NOT NULL DEFAULT 0,
+            availability REAL NOT NULL DEFAULT 0,
+            history_score REAL NOT NULL DEFAULT 0,
+            matched_skills_json TEXT NOT NULL DEFAULT '[]',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(analysis_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_assignment_suggestions_analysis
+            ON assignment_suggestions(analysis_id, rank);
+        CREATE INDEX IF NOT EXISTS idx_assignment_suggestions_user
+            ON assignment_suggestions(user_id, score DESC);"
+    )
+}
+
+fn ensure_team_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS teams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS team_members (
+            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member', 'lead')),
+            joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(team_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id);
+        CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);"
+    )
+}
+
+fn ensure_user_github_login_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "users", "github_login", "TEXT")?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github_login
+            ON users(lower(github_login))
+            WHERE github_login IS NOT NULL AND github_login <> '';",
+    )
+}
+
+fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_feedback_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_type TEXT NOT NULL CHECK(source_type IN ('triage', 'issue', 'assignment')),
+            source_id INTEGER NOT NULL,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            suggested_priority TEXT CHECK(suggested_priority IN ('low', 'medium', 'high', 'urgent')),
+            suggested_assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            decision TEXT NOT NULL CHECK(decision IN ('accepted', 'rejected', 'modified')),
+            decided_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            decided_by_name TEXT NOT NULL DEFAULT '',
+            decided_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            final_priority TEXT CHECK(final_priority IN ('low', 'medium', 'high', 'urgent')),
+            final_assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            outcome TEXT NOT NULL DEFAULT 'open' CHECK(outcome IN ('open', 'done', 'cancelled')),
+            completed_at DATETIME,
+            outcome_updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(source_type, source_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_feedback_decided_at
+            ON ai_feedback_events(decided_at);
+        CREATE INDEX IF NOT EXISTS idx_ai_feedback_task
+            ON ai_feedback_events(task_id);
+        CREATE INDEX IF NOT EXISTS idx_ai_feedback_assignee
+            ON ai_feedback_events(suggested_assignee_id, decision, outcome);"
+    )
+}
+
+fn ensure_feishu_report_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "ai_triage_runs", "report_date", "TEXT")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS feishu_report_deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_date TEXT NOT NULL,
+            run_id INTEGER NOT NULL REFERENCES ai_triage_runs(id) ON DELETE CASCADE,
+            recipient_type TEXT NOT NULL CHECK(recipient_type IN ('open_id', 'chat_id')),
+            recipient_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending', 'sent', 'failed')),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+            next_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            sent_at DATETIME,
+            UNIQUE(report_date, run_id, recipient_type, recipient_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_feishu_report_due
+            ON feishu_report_deliveries(status, next_attempt_at);
+        CREATE INDEX IF NOT EXISTS idx_feishu_report_run
+            ON feishu_report_deliveries(run_id);",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +715,210 @@ mod tests {
     }
 
     #[test]
+    fn github_login_mapping_upgrade_is_repeatable_and_unique() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_users_github_login;
+             ALTER TABLE users DROP COLUMN github_login;
+             PRAGMA user_version = 11",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        assert!(has_column(&conn, "users", "github_login").unwrap());
+        conn.execute(
+            "UPDATE users SET github_login = 'TSTC123' WHERE username = 'admin'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role)
+             VALUES ('mapped', 'x', 'Mapped', 'user')",
+            [],
+        )
+        .unwrap();
+        let duplicate = conn.execute(
+            "UPDATE users SET github_login = 'tstc123' WHERE username = 'mapped'",
+            [],
+        );
+        assert!(duplicate.is_err(), "logins must be unique ignoring case");
+        conn.execute(
+            "UPDATE users SET github_login = NULL WHERE username = 'admin'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE users SET github_login = 'tstc123' WHERE username = 'mapped'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, github_login)
+             VALUES ('empty', 'x', 'Empty', 'user', '')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn issue_intelligence_upgrade_is_repeatable_and_preserves_tasks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('intelligence')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'keep')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 6").unwrap();
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+        let title: String = conn
+            .query_row("SELECT title FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "keep");
+        assert!(has_table(&conn, "ai_providers").unwrap());
+        assert!(has_table(&conn, "github_issue_context").unwrap());
+        assert!(has_table(&conn, "ai_issue_analyses").unwrap());
+        assert!(has_table(&conn, "ai_issue_clusters").unwrap());
+        assert!(has_table(&conn, "ai_analysis_reports").unwrap());
+    }
+
+    #[test]
+    fn developer_matching_upgrade_is_repeatable_and_preserves_tasks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('matching')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'keep')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+        let title: String = conn
+            .query_row("SELECT title FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "keep");
+        assert!(has_table(&conn, "developer_profiles").unwrap());
+        assert!(has_table(&conn, "assignment_suggestions").unwrap());
+    }
+
+    #[test]
+    fn feedback_upgrade_is_repeatable_and_preserves_tasks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('feedback')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'keep')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch("DROP TABLE ai_feedback_events; PRAGMA user_version = 8")
+            .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        let title: String = conn
+            .query_row("SELECT title FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "keep");
+        assert!(has_table(&conn, "ai_feedback_events").unwrap());
+        conn.execute(
+            "INSERT INTO ai_feedback_events (source_type,source_id,task_id,suggested_priority,decision,final_priority)
+             VALUES ('issue',1,?1,'high','accepted','high')",
+            [task_id],
+        )
+        .unwrap();
+        let duplicate = conn.execute(
+            "INSERT INTO ai_feedback_events (source_type,source_id,task_id,decision)
+             VALUES ('issue',1,?1,'accepted')",
+            [task_id],
+        );
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn feishu_report_upgrade_is_repeatable_and_deduplicates_daily_delivery() {
+        use uuid::Uuid;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('report')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'keep')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch(
+            "DROP TABLE feishu_report_deliveries;
+             ALTER TABLE ai_triage_runs DROP COLUMN report_date;
+             PRAGMA user_version = 9",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        let has_report_date: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('ai_triage_runs') WHERE name = 'report_date'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_report_date, 1);
+
+        let title: String = conn
+            .query_row("SELECT title FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "keep");
+        assert!(has_table(&conn, "feishu_report_deliveries").unwrap());
+        conn.execute(
+            "INSERT INTO ai_triage_runs (trigger_kind, status) VALUES ('auto', 'ok')",
+            [],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        let insert = || {
+            conn.execute(
+                "INSERT INTO feishu_report_deliveries (
+                    report_date, run_id, recipient_type, recipient_id,
+                    idempotency_key, payload_json
+                 ) VALUES ('2026-11-30', ?1, 'chat_id', 'oc_report', ?2, '{}')",
+                params![run_id, Uuid::new_v4().to_string()],
+            )
+        };
+        insert().unwrap();
+        assert!(insert().is_err());
+    }
+
+    #[test]
     fn github_upgrade_keeps_existing_tasks_linkable() {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize(&mut conn).unwrap();
@@ -522,8 +931,7 @@ mod tests {
         )
         .unwrap();
         let task_id = conn.last_insert_rowid();
-        conn.execute_batch("PRAGMA user_version = 4")
-            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 4").unwrap();
 
         initialize(&mut conn).unwrap();
         initialize(&mut conn).unwrap();
@@ -567,8 +975,11 @@ mod tests {
             .is_err());
 
         // Dropping the watched repository keeps the imported tasks on their own link.
-        conn.execute("DELETE FROM github_connectors WHERE id = ?1", [connector_id])
-            .unwrap();
+        conn.execute(
+            "DELETE FROM github_connectors WHERE id = ?1",
+            [connector_id],
+        )
+        .unwrap();
         let (repo_id, url): (Option<i64>, Option<String>) = conn
             .query_row(
                 "SELECT github_repo_id, github_issue_url FROM tasks WHERE github_issue_number = 7",
@@ -580,7 +991,9 @@ mod tests {
         assert_eq!(url, None);
 
         let runs: i64 = conn
-            .query_row("SELECT COUNT(*) FROM github_sync_runs", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM github_sync_runs", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(runs, 0);
     }
@@ -653,10 +1066,8 @@ mod tests {
         conn.execute("INSERT INTO projects (name) VALUES ('legacy')", [])
             .unwrap();
         let project_id = conn.last_insert_rowid();
-        conn.execute("DELETE FROM project_members", [])
-            .unwrap();
-        conn.execute_batch("PRAGMA user_version = 3")
-            .unwrap();
+        conn.execute("DELETE FROM project_members", []).unwrap();
+        conn.execute_batch("PRAGMA user_version = 3").unwrap();
 
         initialize(&mut conn).unwrap();
 
@@ -669,8 +1080,7 @@ mod tests {
             .unwrap();
         assert_eq!(member_count, 1);
 
-        conn.execute_batch("PRAGMA user_version = 3")
-            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 3").unwrap();
         initialize(&mut conn).unwrap();
         let member_count_after_second_run = conn
             .query_row(

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>仪表盘 - 知识库管理</title>
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><link rel="stylesheet" href="/assets/app.css">
 </head>
 <body class="bg-gray-100">
     <!-- Mobile sidebar overlay -->
@@ -48,6 +48,9 @@
                         <a href="/admin/settings" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">⚙️ 系统设置</a>
                         <a href="/admin/backups" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">💾 备份管理</a>
                         <a href="/admin/github" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🐙 GitHub 同步</a>
+                        <a href="/admin/ai" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">AI 供应商</a>
+                        <a href="/tasks/intelligence" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">智能分诊</a>
+                        <a href="/tasks?source=github&amp;filter_applied=1" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">GitHub Issue 总览</a>
                         <a href="/admin/feishu" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🔵 飞书连接</a>
                         <a href="/admin/mcp" class="block px-4 py-2.5 ml-8 hover:bg-gray-700 text-gray-300 text-sm">🤖 MCP 设置</a>
                     </div>
@@ -112,6 +115,21 @@
                                 <p class="text-2xl font-bold text-gray-900">{{ role_count }}</p>
                             </div>
                         </div>
+                    </div>
+                </div>
+                <div class="bg-white rounded-lg shadow p-4 md:p-6 mb-6 md:mb-8">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+                        <div>
+                            <h3 class="text-lg font-semibold text-gray-900">GitHub Issue 总览</h3>
+                            <p class="text-sm text-gray-500 mt-1">汇总所有已同步的 GitHub Issue，并按当前优先级查看处理顺序。</p>
+                        </div>
+                        <a href="/tasks?source=github&amp;filter_applied=1" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm whitespace-nowrap">查看优先级总览</a>
+                    </div>
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div class="rounded-lg bg-slate-50 p-4"><p class="text-sm text-gray-500">Issue 总数</p><p class="text-2xl font-bold text-gray-900 mt-1">{{ github_issue_summary.total }}</p></div>
+                        <div class="rounded-lg bg-blue-50 p-4"><p class="text-sm text-blue-700">未完成</p><p class="text-2xl font-bold text-blue-800 mt-1">{{ github_issue_summary.unfinished }}</p></div>
+                        <div class="rounded-lg bg-red-50 p-4"><p class="text-sm text-red-700">紧急 / 高优先级</p><p class="text-2xl font-bold text-red-800 mt-1">{{ github_issue_summary.high_priority }}</p></div>
+                        <div class="rounded-lg bg-amber-50 p-4"><p class="text-sm text-amber-700">已逾期</p><p class="text-2xl font-bold text-amber-800 mt-1">{{ github_issue_summary.overdue }}</p></div>
                     </div>
                 </div>
             </div>

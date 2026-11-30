@@ -47,6 +47,8 @@ sync_to_host() {
         "$SCRIPT_DIR/src/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/src/"
     rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
         "$SCRIPT_DIR/templates/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/templates/"
+    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
+        "$SCRIPT_DIR/static/assets/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/static/assets/"
     rsync -a --checksum --itemize-changes -e "ssh ${SSH[*]}" \
         "$SCRIPT_DIR/Cargo.toml" "$SCRIPT_DIR/Cargo.lock" \
         "$SCRIPT_DIR/deploy.sh" "$SCRIPT_DIR/backup.sh" \

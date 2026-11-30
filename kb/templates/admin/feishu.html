@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>飞书连接 - 知识库管理</title>
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><script src="https://cdn.tailwindcss.com?v=2"></script>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><link rel="stylesheet" href="/assets/app.css">
 </head>
 <body class="bg-gray-100">
     <!-- Mobile sidebar overlay -->
@@ -124,6 +124,82 @@
                         <button type="submit" class="px-4 py-2 bg-gray-800 text-white rounded-md text-sm hover:bg-gray-900">🔍 测试连接</button>
                     </form>
                     <p class="text-xs text-gray-500 mt-2">测试只申请一个 tenant_access_token 来验证凭据，不写日志、不落库。</p>
+                </div>
+
+                <div class="bg-white rounded-lg shadow p-6 mb-6">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <h3 class="text-lg font-semibold text-gray-900">每日 AI 分诊与飞书日报</h3>
+                        {% if report_enabled %}
+                        <span class="px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700">日报已启用</span>
+                        {% else %}
+                        <span class="px-2 py-0.5 rounded-full text-xs bg-gray-200 text-gray-700">日报未启用</span>
+                        {% endif %}
+                    </div>
+                    <p class="text-sm text-gray-500 mb-4">日报跟随每日分诊，在服务器本地时间到达分诊时间后发送。未配置收件人时只跳过日报，不影响分诊队列。</p>
+                    <div class="rounded-lg border border-gray-200 bg-gray-50 p-4 mb-5 text-sm">
+                        <p class="text-gray-600">最近投递：{% if let Some(stamp) = last_report_at %}{{ stamp }}{% else %}从未{% endif %}</p>
+                        {% if let Some(status) = last_report_status %}
+                        <p class="mt-1 text-gray-600">状态：{{ status }} · 尝试 {{ last_report_attempts.unwrap_or(0) }} 次 · {{ last_report_recipient.as_deref().unwrap_or("") }}</p>
+                        {% endif %}
+                        {% if let Some(result) = last_report_result %}<p class="mt-1 text-gray-600 break-all">{{ result }}</p>{% endif %}
+                    </div>
+                    <form action="/admin/feishu/automation" method="post" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <label class="text-sm flex items-end gap-2 pb-2">
+                            <input type="checkbox" name="ai_triage_enabled" value="1" {% if triage_enabled %}checked{% endif %} class="rounded border-gray-300">
+                            <span class="text-gray-700">启用每日 AI 分诊</span>
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">每日分诊时间（服务器本地时间）</span>
+                            <input type="time" name="ai_triage_time" value="{{ triage_time }}" required class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">单次任务上限（1–500）</span>
+                            <input type="number" name="ai_triage_max_tasks" value="{{ triage_max_tasks }}" min="1" max="500" required class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">AI 并发数（1–5）</span>
+                            <input type="number" name="ai_triage_concurrency" value="{{ triage_concurrency }}" min="1" max="5" required class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <div class="md:col-span-2 border-t pt-4 mt-2">
+                            <h4 class="font-medium text-gray-900 mb-3">飞书日报</h4>
+                        </div>
+                        <label class="text-sm flex items-end gap-2 pb-2">
+                            <input type="checkbox" name="feishu_report_enabled" value="1" {% if report_enabled %}checked{% endif %} class="rounded border-gray-300">
+                            <span class="text-gray-700">启用飞书日报</span>
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">收件人类型</span>
+                            <select name="feishu_report_recipient_type" class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                                <option value="open_id" {% if report_recipient_type == "open_id" %}selected{% endif %}>open_id（用户）</option>
+                                <option value="chat_id" {% if report_recipient_type == "chat_id" %}selected{% endif %}>chat_id（群）</option>
+                            </select>
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">收件人 ID</span>
+                            <input type="text" name="feishu_report_recipient_id" value="{{ report_recipient_id }}" placeholder="ou_... 或 oc_..." autocomplete="off" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">日报标题</span>
+                            <input type="text" name="feishu_report_title" value="{{ report_title }}" maxlength="40" class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">卡片最多展示任务数（1–20）</span>
+                            <input type="number" name="feishu_report_max_items" value="{{ report_max_items }}" min="1" max="20" required class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <label class="text-sm">
+                            <span class="block text-gray-700 mb-1">请求超时（秒，5–120）</span>
+                            <input type="number" name="feishu_report_timeout_seconds" value="{{ report_timeout_seconds }}" min="5" max="120" required class="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+                        </label>
+                        <div class="md:col-span-2">
+                            <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">保存分诊与日报设置</button>
+                        </div>
+                    </form>
+                    <form action="/admin/feishu/report/test" method="post" class="mt-4">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="px-4 py-2 bg-gray-800 text-white rounded-md text-sm hover:bg-gray-900">发送飞书日报测试</button>
+                    </form>
+                    <p class="text-xs text-gray-500 mt-2">测试使用当前收件人与标题，不写入正式投递记录；日报开关关闭时也可以测试。飞书应用需开通 im:message 权限并发布版本。</p>
                 </div>
 
                 <div class="bg-white rounded-lg shadow p-6 mb-6">
