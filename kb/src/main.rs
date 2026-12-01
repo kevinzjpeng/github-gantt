@@ -4123,6 +4123,67 @@ async fn intelligence_review(
     Redirect::to("/tasks/intelligence?notice=decided").into_response()
 }
 
+async fn intelligence_batch_review(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let csrf_token = pairs
+        .iter()
+        .find(|(key, _)| key == "csrf_token")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    if !verify_csrf(&db, &jar, csrf_token) {
+        return redirect_to_error("/tasks/intelligence", "csrf");
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    for (key, value) in &pairs {
+        if key != "ids" {
+            continue;
+        }
+        if let Ok(id) = value.parse::<i64>() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return redirect_to_error("/tasks/intelligence", "invalid");
+    }
+    let mut applied = 0usize;
+    let mut failed = 0usize;
+    for id in ids {
+        match feedback::decide_issue(
+            &db,
+            id,
+            feedback::Decision::Accepted,
+            None,
+            user.id,
+            user_is_admin(&user),
+        ) {
+            Ok(()) => applied += 1,
+            Err(error) => {
+                failed += 1;
+                eprintln!("Batch issue review {} failed: {}", id, error);
+            }
+        }
+    }
+    let message = if failed == 0 {
+        format!("批量采纳完成：成功 {} 条", applied)
+    } else {
+        format!(
+            "批量采纳完成：成功 {} 条，未处理 {} 条（可能已处理、证据已变化或无权限）",
+            applied, failed
+        )
+    };
+    redirect_to_notice("/tasks/intelligence", &message)
+}
+
 async fn calibration_page(
     jar: CookieJar,
     Query(query): Query<TaskListQuery>,
@@ -7908,6 +7969,10 @@ async fn main() {
         .route("/tasks/intelligence/run", post(intelligence_run))
         .route("/tasks/intelligence/status", get(intelligence_status))
         .route("/tasks/intelligence/settings", post(intelligence_settings))
+        .route(
+            "/tasks/intelligence/batch-review",
+            post(intelligence_batch_review),
+        )
         .route("/tasks/intelligence/:id/review", post(intelligence_review))
         .route("/tasks/intelligence/:id/assignment", post(assignment_decision))
         .route("/tasks/calibration", get(calibration_page))

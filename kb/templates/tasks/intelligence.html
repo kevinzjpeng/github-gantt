@@ -48,9 +48,13 @@
     </section>
     <section class="bg-white rounded-lg shadow overflow-hidden">
         <div class="p-5"><h2 class="text-lg font-semibold">优先级总览与审核队列</h2><p class="text-sm text-slate-500 mt-1">分数 = 置信度 ×（严重度 30% + 影响范围 25% + 紧迫性 20% + 回归/发布阻断 15% + 用户影响 10%）× 100 − 变通方案扣分。确认建议会把优先级写回任务并记录反馈；忽略只记录人工决定。仅管理员或项目负责人可写回。</p></div>
-        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3 text-left">分数 / 优先级</th><th class="p-3 text-left">Issue</th><th class="p-3 text-left">建议动作</th><th class="p-3 text-left">理由与证据</th><th class="p-3 text-left">审核</th></tr></thead><tbody>
-        {% for item in candidates %}<tr class="border-t align-top"><td class="p-3"><span class="text-xl font-bold">{{ item.score }}</span><br><span class="text-xs uppercase text-slate-500">{{ item.priority }}</span></td><td class="p-3 max-w-xs"><a href="/tasks/{{ item.task_id }}" class="font-medium text-indigo-700">{{ item.title }}</a><br><span class="text-xs text-slate-500">{{ item.repo_name }} #{{ item.issue_number }}</span></td><td class="p-3"><span class="px-2 py-1 rounded bg-slate-100 text-xs">{{ item.action }}</span><br><span class="text-xs text-slate-500">{{ item.state }}</span></td><td class="p-3 max-w-md"><p>{{ item.reason }}</p><details class="mt-1"><summary class="cursor-pointer text-xs text-indigo-600">查看证据</summary><pre class="whitespace-pre-wrap text-xs bg-slate-50 p-2 mt-1">{{ item.evidence_json }}</pre></details></td><td class="p-3"><div class="space-y-2">{% if item.state == "pending" && item.decision.is_none() %}{% if item.stale %}<span class="text-xs text-amber-700">Issue 证据已变化：只能忽略旧建议。</span>{% endif %}{% if item.can_apply && !item.stale %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="reviewed"><button class="px-2 py-1 bg-green-600 text-white rounded text-xs">采纳 {{ item.priority }}</button></form>{% endif %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="dismissed"><button class="px-2 py-1 bg-slate-200 rounded text-xs">忽略</button></form>{% if item.can_apply && !item.stale %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="reviewed"><select name="final_priority" class="border rounded p-1 text-xs"><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="urgent">紧急</option></select><button class="px-2 py-1 bg-indigo-600 text-white rounded text-xs">调整并采纳</button></form>{% endif %}{% else %}<span class="text-xs text-slate-500">{% if let Some(decision) = item.decision %}{{ decision }}{% else %}{{ item.state }}{% endif %}</span>{% endif %}</div></td></tr>{% endfor %}
-        {% if candidates.is_empty() %}<tr><td colspan="5" class="p-8 text-center text-slate-500">暂无可审核的分析结果。</td></tr>{% endif %}
+        <div class="px-5 pb-4 flex flex-wrap items-center gap-3">
+            <form id="batch-review-form" action="/tasks/intelligence/batch-review" method="post" class="flex flex-wrap items-center gap-3"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button id="batch-apply-button" disabled class="px-3 py-1.5 bg-green-600 text-white rounded text-sm">批量采纳选中</button><span id="batch-selected-count" class="text-xs text-slate-500">已选 0 条</span></form>
+            <p class="text-xs text-slate-500">勾选后一次性按 AI 建议优先级采纳；仅能选择未处理、证据未过期且有编辑权限的建议。</p>
+        </div>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3 text-left"><input type="checkbox" id="batch-select-all" aria-label="全选可采纳建议"></th><th class="p-3 text-left">分数 / 优先级</th><th class="p-3 text-left">Issue</th><th class="p-3 text-left">建议动作</th><th class="p-3 text-left">理由与证据</th><th class="p-3 text-left">审核</th></tr></thead><tbody>
+        {% for item in candidates %}<tr class="border-t align-top"><td class="p-3">{% if item.state == "pending" && item.decision.is_none() && item.can_apply && !item.stale %}<input type="checkbox" class="batch-checkbox" name="ids" value="{{ item.id }}" form="batch-review-form" aria-label="选择建议 #{{ item.id }}">{% endif %}</td><td class="p-3"><span class="text-xl font-bold">{{ item.score }}</span><br><span class="text-xs uppercase text-slate-500">{{ item.priority }}</span></td><td class="p-3 max-w-xs"><a href="/tasks/{{ item.task_id }}" class="font-medium text-indigo-700">{{ item.title }}</a><br><span class="text-xs text-slate-500">{{ item.repo_name }} #{{ item.issue_number }}</span></td><td class="p-3"><span class="px-2 py-1 rounded bg-slate-100 text-xs">{{ item.action }}</span><br><span class="text-xs text-slate-500">{{ item.state }}</span></td><td class="p-3 max-w-md"><p>{{ item.reason }}</p><details class="mt-1"><summary class="cursor-pointer text-xs text-indigo-600">查看证据</summary><pre class="whitespace-pre-wrap text-xs bg-slate-50 p-2 mt-1">{{ item.evidence_json }}</pre></details></td><td class="p-3"><div class="space-y-2">{% if item.state == "pending" && item.decision.is_none() %}{% if item.stale %}<span class="text-xs text-amber-700">Issue 证据已变化：只能忽略旧建议。</span>{% endif %}{% if item.can_apply && !item.stale %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="reviewed"><button class="px-2 py-1 bg-green-600 text-white rounded text-xs">采纳 {{ item.priority }}</button></form>{% endif %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="dismissed"><button class="px-2 py-1 bg-slate-200 rounded text-xs">忽略</button></form>{% if item.can_apply && !item.stale %}<form action="/tasks/intelligence/{{ item.id }}/review" method="post" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="state" value="reviewed"><select name="final_priority" class="border rounded p-1 text-xs"><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="urgent">紧急</option></select><button class="px-2 py-1 bg-indigo-600 text-white rounded text-xs">调整并采纳</button></form>{% endif %}{% else %}<span class="text-xs text-slate-500">{% if let Some(decision) = item.decision %}{{ decision }}{% else %}{{ item.state }}{% endif %}</span>{% endif %}</div></td></tr>{% endfor %}
+        {% if candidates.is_empty() %}<tr><td colspan="6" class="p-8 text-center text-slate-500">暂无可审核的分析结果。</td></tr>{% endif %}
         </tbody></table></div>
     </section>
     <section class="bg-white rounded-lg shadow p-5">
@@ -59,6 +63,52 @@
     </section>
     <section class="bg-white rounded-lg shadow p-5"><h2 class="text-lg font-semibold mb-3">运行历史</h2><div class="space-y-2" id="run-history">{% for run in history %}<div class="flex flex-wrap gap-3 text-sm border-b pb-2"><span class="font-medium">#{{ run.id }}</span><span>{{ run.status }}</span><span>扫描 {{ run.scanned_count }}</span><span>分析 {{ run.analyzed_count }}</span><span>错误 {{ run.error_count }}</span><span class="text-slate-500">{{ run.created_at }}</span></div>{% endfor %}</div></section>
 </main>
+<script>
+(function () {
+  var form = document.getElementById('batch-review-form');
+  if (!form) return;
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('.batch-checkbox'));
+  var all = document.getElementById('batch-select-all');
+  var button = document.getElementById('batch-apply-button');
+  var counter = document.getElementById('batch-selected-count');
+
+  function chosen() {
+    return boxes.filter(function (box) { return box.checked; }).length;
+  }
+
+  function refresh() {
+    var total = chosen();
+    if (counter) counter.textContent = '已选 ' + total + ' 条';
+    if (button) {
+      button.disabled = total === 0;
+      button.style.opacity = total === 0 ? '0.5' : '1';
+    }
+    if (all) {
+      all.checked = boxes.length > 0 && total === boxes.length;
+      all.indeterminate = total > 0 && total < boxes.length;
+    }
+  }
+
+  boxes.forEach(function (box) { box.addEventListener('change', refresh); });
+  if (all) {
+    all.addEventListener('change', function () {
+      boxes.forEach(function (box) { box.checked = all.checked; });
+      refresh();
+    });
+  }
+  form.addEventListener('submit', function (event) {
+    var total = chosen();
+    if (total === 0) {
+      event.preventDefault();
+      return;
+    }
+    if (!window.confirm('按 AI 建议优先级批量采纳 ' + total + ' 条？')) {
+      event.preventDefault();
+    }
+  });
+  refresh();
+})();
+</script>
 {% if analysis_running %}
 <script>
 (function () {
