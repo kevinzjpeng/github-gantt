@@ -135,12 +135,6 @@ pub struct TriageSummary {
     pub message: String,
 }
 
-impl TriageSummary {
-    pub fn succeeded(&self) -> bool {
-        self.status == "ok"
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct TriageRun {
     pub id: i64,
@@ -487,6 +481,25 @@ async fn finish_run(db: &Arc<StdMutex<Connection>>, summary: &TriageSummary, dur
     }
 }
 
+pub fn running(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ai_triage_runs WHERE status = 'running')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|_| "读取 AI 分诊运行状态失败".to_string())
+}
+
+pub fn mark_interrupted_runs(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE ai_triage_runs
+         SET status = 'error', message = '服务重启，运行中断'
+         WHERE status = 'running'",
+        [],
+    )
+    .map_err(|error| format!("Failed to mark interrupted AI triage runs: {}", error))
+}
+
 pub fn list_runs(conn: &Connection, limit: usize) -> Result<Vec<TriageRun>, String> {
     let limit = limit.clamp(1, 100);
     let mut statement = conn
@@ -646,6 +659,16 @@ mod tests {
         assert_eq!(pending, 1);
         assert_eq!(unchanged, 1);
         assert_eq!(list_runs(&conn, 20).unwrap().len(), 2);
+        assert!(!running(&conn).unwrap());
+
+        conn.execute(
+            "INSERT INTO ai_triage_runs (trigger_kind, status) VALUES ('manual', 'running')",
+            [],
+        )
+        .unwrap();
+        assert!(running(&conn).unwrap());
+        assert_eq!(mark_interrupted_runs(&conn).unwrap(), 1);
+        assert!(!running(&conn).unwrap());
     }
 
     async fn spawn_classification_server(expected_requests: usize) -> String {

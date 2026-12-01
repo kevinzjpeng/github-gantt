@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>校准与反馈 - 知识库管理</title>
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    {% if triage_running %}<meta http-equiv="refresh" content="6">{% endif %}
     <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body class="bg-slate-50 min-h-screen">
@@ -25,13 +26,17 @@
 <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
     {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
     {% if let Some(message) = notice %}<div class="rounded bg-green-50 border border-green-200 text-green-700 px-4 py-3">{{ message }}</div>{% endif %}
+    {% if triage_running %}<div class="rounded bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3">每日分类正在后台运行{% if let Some(run) = latest_run %}（运行 #{{ run.id }}，开始于 {{ run.started_at }}）{% endif %}，完成后本页会自动刷新；现在关闭页面也不影响运行。</div>{% endif %}
     <section class="bg-white rounded-lg shadow p-5 flex flex-col lg:flex-row lg:items-center gap-4">
         <div class="flex-1">
             <h2 class="text-lg font-semibold">AI 建议 → 人工决定 → 完成结果</h2>
             <p class="text-sm text-slate-600 mt-1">指标按当前账号可见项目统计。本周为自然周（周一至周日）；历史显示最近 8 个有记录的周。完成、取消和重新打开任务都会自动回写结果；历史周的结果列按当前状态实时更新。</p>
+            {% if let Some(run) = latest_run %}
+            <p class="text-xs text-slate-500 mt-2">最近运行 #{{ run.id }} · {% if run.status == "ok" %}成功{% else if run.status == "running" %}运行中{% else %}失败{% endif %} · {{ run.trigger_kind }} · {{ run.started_at }}{% if run.status != "running" %} · 用时 {{ run.duration_seconds }}s · 扫描 {{ run.scanned_count }} · 新建议 {{ run.suggested_count }} · 未变 {{ run.unchanged_count }} · 跳过 {{ run.skipped_count }} · 错误 {{ run.error_count }}{% endif %}{% if run.status != "ok" && run.status != "running" && !run.message.is_empty() %} · {{ run.message }}{% endif %}</p>
+            {% endif %}
         </div>
         {% if let Some(user) = current_user %}{% if user.role == "admin" %}
-        <form action="/tasks/calibration/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-5 py-2.5 bg-indigo-600 text-white rounded whitespace-nowrap">立即运行每日分类</button></form>
+        <form action="/tasks/calibration/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button {% if triage_running %}disabled class="px-5 py-2.5 bg-slate-300 text-slate-600 rounded whitespace-nowrap cursor-not-allowed"{% else %}class="px-5 py-2.5 bg-indigo-600 text-white rounded whitespace-nowrap"{% endif %}>{% if triage_running %}后台运行中…{% else %}立即运行每日分类{% endif %}</button></form>
         {% endif %}{% endif %}
     </section>
     <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">

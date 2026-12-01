@@ -30,6 +30,7 @@ use uuid::Uuid;
 struct AppState {
     db: Arc<Mutex<Connection>>,
     feishu_config: FeishuConfig,
+    triage_manual_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -3606,6 +3607,8 @@ struct CalibrationTemplate {
     csrf_token: String,
     error: Option<String>,
     notice: Option<String>,
+    latest_run: Option<triage::TriageRun>,
+    triage_running: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3889,18 +3892,46 @@ async fn calibration_page(
             return Redirect::to("/tasks?error=classification_failed").into_response();
         }
     };
+    let latest_run = triage::list_runs(&db, 1)
+        .ok()
+        .and_then(|runs| runs.into_iter().next());
+    let triage_running = latest_run
+        .as_ref()
+        .map(|run| run.status == "running")
+        .unwrap_or(false)
+        || state
+            .triage_manual_running
+            .load(std::sync::atomic::Ordering::SeqCst);
     Html(
         CalibrationTemplate {
             current_user: Some(user),
             view,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
-            notice: decoded_notice(query.notice.as_deref()),
+            notice: match query.notice.as_deref() {
+                Some("triaged_started") => {
+                    Some("已开始后台运行每日分类，运行期间本页会自动刷新".to_string())
+                }
+                Some("triaged_running") => {
+                    Some("每日分类已经在后台运行，请等待完成".to_string())
+                }
+                other => decoded_notice(other),
+            },
+            latest_run,
+            triage_running,
         }
         .render()
         .unwrap(),
     )
     .into_response()
+}
+
+struct RunFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RunFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn calibration_run(
@@ -3916,14 +3947,33 @@ async fn calibration_run(
         if !verify_csrf(&db, &jar, &form.csrf_token) {
             return Redirect::to("/tasks/calibration?error=csrf").into_response();
         }
+        if triage::running(&db).unwrap_or(false) {
+            return Redirect::to("/tasks/calibration?notice=triaged_running").into_response();
+        }
     }
-    let summary = triage::run(state.db.clone(), triage::TriageTrigger::Manual).await;
-    if summary.succeeded() {
-        Redirect::to("/tasks/calibration?notice=triaged").into_response()
-    } else {
-        eprintln!("Manual triage failed: {}", summary.message);
-        Redirect::to("/tasks/calibration?error=classification_failed").into_response()
+    if state
+        .triage_manual_running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Redirect::to("/tasks/calibration?notice=triaged_running").into_response();
     }
+    let db = state.db.clone();
+    let flag = state.triage_manual_running.clone();
+    tokio::spawn(async move {
+        let _guard = RunFlagGuard(flag);
+        let summary = triage::run(db, triage::TriageTrigger::Manual).await;
+        eprintln!(
+            "Manual AI triage finished: status={} message={}",
+            summary.status, summary.message
+        );
+    });
+    Redirect::to("/tasks/calibration?notice=triaged_started").into_response()
 }
 
 async fn triage_review(
@@ -7111,6 +7161,13 @@ async fn main() {
         }
     }
 
+    // A run still marked "running" at boot belongs to a process that died mid-run.
+    if let Ok(interrupted) = triage::mark_interrupted_runs(&conn) {
+        if interrupted > 0 {
+            eprintln!("Marked {} interrupted AI triage run(s) as error", interrupted);
+        }
+    }
+
     // 飞书配置 - 请替换为你的实际配置
     let feishu_config = FeishuConfig {
         app_id: std::env::var("FEISHU_APP_ID").unwrap_or_else(|_| "your_app_id".to_string()),
@@ -7124,6 +7181,7 @@ async fn main() {
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         feishu_config,
+        triage_manual_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     let app = Router::new()
