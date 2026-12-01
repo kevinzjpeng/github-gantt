@@ -12,9 +12,10 @@
 <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
     {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
     {% if let Some(message) = notice %}<div class="rounded bg-green-50 border border-green-200 text-green-700 px-4 py-3">{{ message }}</div>{% endif %}
+    {% if analysis_running %}<div class="rounded bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3">全局分析正在后台运行<span id="running-report">{% if let Some(report) = summary %}{% if report.status == "running" %}（报告 #{{ report.id }}，开始于 {{ report.created_at }}）{% endif %}{% endif %}</span>：扫描 <b id="running-scanned">{% if let Some(report) = summary %}{% if report.status == "running" %}{{ report.scanned_count }}{% else %}0{% endif %}{% else %}0{% endif %}</b> · 分析 <b id="running-analyzed">{% if let Some(report) = summary %}{% if report.status == "running" %}{{ report.analyzed_count }}{% else %}0{% endif %}{% else %}0{% endif %}</b> · 错误 <b id="running-errors">{% if let Some(report) = summary %}{% if report.status == "running" %}{{ report.error_count }}{% else %}0{% endif %}{% else %}0{% endif %}</b>，完成后本页会自动更新；现在关闭页面也不影响运行。</div>{% endif %}
     <section class="bg-white rounded-lg shadow p-5 flex flex-col lg:flex-row lg:items-center gap-4">
         <div class="flex-1"><h2 class="text-lg font-semibold">全局研发分诊</h2><p class="text-sm text-slate-600 mt-1">仅分析当前账号可见的未完成 GitHub Issues。AI 提供判断信号，优先级分数由确定性公式计算；所有操作只读，不自动写回 GitHub。</p></div>
-        <form action="/tasks/intelligence/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-5 py-2.5 bg-indigo-600 text-white rounded whitespace-nowrap">运行全局分析</button></form>
+        <form action="/tasks/intelligence/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button {% if analysis_running %}disabled class="px-5 py-2.5 bg-slate-300 text-slate-600 rounded whitespace-nowrap cursor-not-allowed"{% else %}class="px-5 py-2.5 bg-indigo-600 text-white rounded whitespace-nowrap"{% endif %}>{% if analysis_running %}后台运行中…{% else %}运行全局分析{% endif %}</button></form>
     </section>
     {% if let Some(report) = summary %}
     <section class="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -56,7 +57,70 @@
         <div class="flex flex-wrap items-end justify-between gap-3 mb-3"><div><h2 class="text-lg font-semibold">开发人员匹配建议</h2><p class="text-sm text-slate-500 mt-1">匹配分 = 技能契合 × 空闲度 × 近 180 天同仓库历史表现 × 100。只展示项目成员中的前 3 名；点击采纳才会修改负责人，结果进入反馈闭环。</p></div><a href="/tasks/developers" class="text-sm text-indigo-600">维护团队画像 →</a></div>
         <div class="grid lg:grid-cols-2 gap-3">{% for suggestion in suggestions %}<article class="border rounded p-4"><div class="flex items-start justify-between gap-3"><div><p class="text-xs text-slate-500">#{{ suggestion.rank }} · <a href="/tasks/{{ suggestion.task_id }}" class="text-indigo-600">{{ suggestion.issue_title }}</a></p><h3 class="font-semibold mt-1">{{ suggestion.display_name }}</h3></div><span class="text-2xl font-bold text-indigo-700">{{ suggestion.score_label }}</span></div><div class="grid grid-cols-3 gap-2 my-3 text-center text-xs"><div class="bg-slate-50 rounded p-2"><p class="text-slate-500">技能</p><p class="font-semibold">{{ suggestion.skill_label }}</p></div><div class="bg-slate-50 rounded p-2"><p class="text-slate-500">空闲度</p><p class="font-semibold">{{ suggestion.availability_label }}</p></div><div class="bg-slate-50 rounded p-2"><p class="text-slate-500">历史</p><p class="font-semibold">{{ suggestion.history_label }}</p></div></div><ul class="text-xs text-slate-600 space-y-1">{% for evidence in suggestion.evidence %}<li>• {{ evidence }}</li>{% endfor %}</ul><div class="mt-3 flex flex-wrap gap-2">{% if suggestion.decision.is_none() && suggestion.can_decide %}<form action="/tasks/intelligence/{{ suggestion.analysis_id }}/assignment" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="decision" value="accepted"><input type="hidden" name="candidate_id" value="{{ suggestion.user_id }}"><button class="px-3 py-1.5 bg-green-600 text-white rounded text-xs">采纳派单</button></form>{% if suggestion.rank == 1 %}<form action="/tasks/intelligence/{{ suggestion.analysis_id }}/assignment" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="decision" value="rejected"><button class="px-3 py-1.5 bg-slate-200 rounded text-xs">忽略整组建议</button></form>{% endif %}{% else %}<span class="text-xs text-slate-500">反馈：{% if let Some(decision) = suggestion.decision %}{{ decision }}{% else %}待决定{% endif %}</span>{% endif %}</div></article>{% endfor %}{% if suggestions.is_empty() %}<p class="text-sm text-slate-500">暂无派单建议。请先维护团队技能、容量与 WIP 上限，再运行全局分析。</p>{% endif %}</div>
     </section>
-    <section class="bg-white rounded-lg shadow p-5"><h2 class="text-lg font-semibold mb-3">运行历史</h2><div class="space-y-2">{% for run in history %}<div class="flex flex-wrap gap-3 text-sm border-b pb-2"><span class="font-medium">#{{ run.id }}</span><span>{{ run.status }}</span><span>扫描 {{ run.scanned_count }}</span><span>分析 {{ run.analyzed_count }}</span><span>错误 {{ run.error_count }}</span><span class="text-slate-500">{{ run.created_at }}</span></div>{% endfor %}</div></section>
+    <section class="bg-white rounded-lg shadow p-5"><h2 class="text-lg font-semibold mb-3">运行历史</h2><div class="space-y-2" id="run-history">{% for run in history %}<div class="flex flex-wrap gap-3 text-sm border-b pb-2"><span class="font-medium">#{{ run.id }}</span><span>{{ run.status }}</span><span>扫描 {{ run.scanned_count }}</span><span>分析 {{ run.analyzed_count }}</span><span>错误 {{ run.error_count }}</span><span class="text-slate-500">{{ run.created_at }}</span></div>{% endfor %}</div></section>
 </main>
+{% if analysis_running %}
+<script>
+(function () {
+  var finished = false;
+
+  function setText(id, value) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = value;
+  }
+
+  function renderHistory(history) {
+    var list = document.getElementById('run-history');
+    if (!list) return;
+    list.textContent = '';
+    history.forEach(function (run) {
+      var row = document.createElement('div');
+      row.className = 'flex flex-wrap gap-3 text-sm border-b pb-2';
+      [['font-medium', '#' + run.id], ['', run.status], ['', '扫描 ' + run.scanned_count], ['', '分析 ' + run.analyzed_count], ['', '错误 ' + run.error_count], ['text-slate-500', run.created_at]].forEach(function (item) {
+        var span = document.createElement('span');
+        span.className = item[0];
+        span.textContent = item[1];
+        row.appendChild(span);
+      });
+      list.appendChild(row);
+    });
+  }
+
+  function apply(data) {
+    if (!data.running) {
+      if (!finished) {
+        finished = true;
+        window.location.reload();
+      }
+      return;
+    }
+    var report = data.report && data.report.status === 'running' ? data.report : null;
+    setText('running-report', report ? '（报告 #' + report.id + '，开始于 ' + report.created_at + '）' : '');
+    setText('running-scanned', report ? report.scanned_count : 0);
+    setText('running-analyzed', report ? report.analyzed_count : 0);
+    setText('running-errors', report ? report.error_count : 0);
+    renderHistory(data.history || []);
+    window.setTimeout(poll, 4000);
+  }
+
+  function poll() {
+    fetch('/tasks/intelligence/status', {headers: {'Accept': 'application/json'}})
+      .then(function (response) {
+        if (response.status === 401 || response.status === 403) return null;
+        if (!response.ok) throw new Error('status ' + response.status);
+        return response.json();
+      })
+      .then(function (data) {
+        if (data) apply(data);
+      })
+      .catch(function () {
+        window.setTimeout(poll, 8000);
+      });
+  }
+
+  window.setTimeout(poll, 4000);
+})();
+</script>
+{% endif %}
 </body>
 </html>

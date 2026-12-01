@@ -24,6 +24,7 @@ use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -32,6 +33,7 @@ struct AppState {
     db: Arc<Mutex<Connection>>,
     feishu_config: FeishuConfig,
     triage_manual_running: Arc<std::sync::atomic::AtomicBool>,
+    analysis_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -3537,6 +3539,7 @@ struct IntelligenceTemplate {
     csrf_token: String,
     error: Option<String>,
     notice: Option<String>,
+    analysis_running: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3751,6 +3754,68 @@ async fn admin_ai_delete(
     Redirect::to("/admin/ai?notice=deleted").into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AiProviderTestForm {
+    csrf_token: String,
+}
+
+async fn admin_ai_test(
+    jar: CookieJar,
+    Path(provider_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<AiProviderTestForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+    if !user_is_admin(&user) {
+        return json_error(StatusCode::FORBIDDEN, "仅管理员可测试 AI 供应商");
+    }
+    let (provider, config) = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, &form.csrf_token) {
+            return json_error(StatusCode::FORBIDDEN, "CSRF 校验失败，请刷新页面后重试");
+        }
+        match issue_intelligence::provider_test_config(&db, provider_id) {
+            Ok(ok) => ok,
+            Err(error) if error.contains("不存在") => {
+                return json_error(StatusCode::NOT_FOUND, &error);
+            }
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, &error),
+        }
+    };
+
+    let started = Instant::now();
+    match config
+        .complete(
+            Some("你是 AI 连通性测试助手。"),
+            "这是一条连通性测试，请只回复 OK。",
+            64,
+        )
+        .await
+    {
+        Ok(reply) => {
+            let reply: String = reply.trim().chars().take(200).collect();
+            Json(serde_json::json!({
+                "ok": true,
+                "provider": provider.name,
+                "protocol": provider.protocol,
+                "model": provider.model,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "reply": reply,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            eprintln!(
+                "AI provider test failed (provider {}): {}",
+                provider.id, error
+            );
+            json_error(StatusCode::BAD_GATEWAY, &error)
+        }
+    }
+}
+
 async fn intelligence_page(
     jar: CookieJar,
     Query(query): Query<TaskListQuery>,
@@ -3763,6 +3828,13 @@ async fn intelligence_page(
     let is_admin = user_is_admin(&user);
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let summary = issue_intelligence::latest_report(&db, user.id, is_admin).unwrap_or_default();
+    let analysis_running = summary
+        .as_ref()
+        .map(|report| report.status == "running")
+        .unwrap_or(false)
+        || state
+            .analysis_running
+            .load(std::sync::atomic::Ordering::SeqCst);
     let history = issue_intelligence::report_history(&db, user.id, is_admin).unwrap_or_default();
     let mut candidates = summary
         .as_ref()
@@ -3823,7 +3895,16 @@ async fn intelligence_page(
             providers,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
-            notice: decoded_notice(query.notice.as_deref()),
+            notice: match query.notice.as_deref() {
+                Some("analysis_started") => {
+                    Some("已开始后台全局分析，运行期间本页会自动刷新".to_string())
+                }
+                Some("analysis_running") => {
+                    Some("全局分析已经在后台运行，请等待完成".to_string())
+                }
+                other => decoded_notice(other),
+            },
+            analysis_running,
         }
         .render()
         .unwrap(),
@@ -3847,13 +3928,69 @@ async fn intelligence_run(
             return Redirect::to("/tasks/intelligence?error=csrf").into_response();
         }
     }
-    match issue_intelligence::run(state.db.clone(), user.id, is_admin, None).await {
-        Ok(_) => Redirect::to("/tasks/intelligence").into_response(),
-        Err(error) => {
-            eprintln!("Issue intelligence run failed: {}", error);
-            Redirect::to("/tasks/intelligence?error=classification_failed").into_response()
-        }
+    if state
+        .analysis_running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Redirect::to("/tasks/intelligence?notice=analysis_running").into_response();
     }
+    let db = state.db.clone();
+    let flag = state.analysis_running.clone();
+    tokio::spawn(async move {
+        let _guard = RunFlagGuard(flag);
+        match issue_intelligence::run(db, user.id, is_admin, None).await {
+            Ok(report_id) => eprintln!("Issue intelligence run finished: report={}", report_id),
+            Err(error) => eprintln!("Issue intelligence run failed: {}", error),
+        }
+    });
+    Redirect::to("/tasks/intelligence?notice=analysis_started").into_response()
+}
+
+async fn intelligence_status(jar: CookieJar, State(state): State<AppState>) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+    if !user_is_admin(&user) {
+        return json_error(StatusCode::FORBIDDEN, "仅管理员可查看分析状态");
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let report = issue_intelligence::latest_report(&db, user.id, true)
+        .ok()
+        .flatten();
+    let running = report
+        .as_ref()
+        .map(|report| report.status == "running")
+        .unwrap_or(false)
+        || state
+            .analysis_running
+            .load(std::sync::atomic::Ordering::SeqCst);
+    let history = issue_intelligence::report_history(&db, user.id, true).unwrap_or_default();
+    let report_json = |report: &issue_intelligence::ReportSummary| {
+        serde_json::json!({
+            "id": report.id,
+            "status": report.status,
+            "scanned_count": report.scanned_count,
+            "analyzed_count": report.analyzed_count,
+            "duplicate_count": report.duplicate_count,
+            "stale_count": report.stale_count,
+            "error_count": report.error_count,
+            "duration_seconds": report.duration_seconds,
+            "message": report.message,
+            "created_at": report.created_at,
+        })
+    };
+    Json(serde_json::json!({
+        "running": running,
+        "report": report.as_ref().map(|report| report_json(report)),
+        "history": history.iter().map(|report| report_json(report)).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 async fn intelligence_settings(
@@ -7378,6 +7515,14 @@ async fn main() {
             eprintln!("Marked {} interrupted AI triage run(s) as error", interrupted);
         }
     }
+    if let Ok(interrupted) = issue_intelligence::mark_interrupted_reports(&conn) {
+        if interrupted > 0 {
+            eprintln!(
+                "Marked {} interrupted issue analysis report(s) as error",
+                interrupted
+            );
+        }
+    }
 
     // 飞书配置 - 请替换为你的实际配置
     let feishu_config = FeishuConfig {
@@ -7393,6 +7538,7 @@ async fn main() {
         db: Arc::new(Mutex::new(conn)),
         feishu_config,
         triage_manual_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        analysis_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     let app = Router::new()
@@ -7433,6 +7579,7 @@ async fn main() {
         .route("/tasks", get(tasks_page))
         .route("/tasks/intelligence", get(intelligence_page))
         .route("/tasks/intelligence/run", post(intelligence_run))
+        .route("/tasks/intelligence/status", get(intelligence_status))
         .route("/tasks/intelligence/settings", post(intelligence_settings))
         .route("/tasks/intelligence/:id/review", post(intelligence_review))
         .route("/tasks/intelligence/:id/assignment", post(assignment_decision))
@@ -7460,6 +7607,7 @@ async fn main() {
         .route("/tasks/:id/delete", post(task_delete))
         .route("/admin/ai", get(admin_ai_page).post(admin_ai_save))
         .route("/admin/ai/:id/delete", post(admin_ai_delete))
+        .route("/admin/ai/:id/test", post(admin_ai_test))
         .route("/admin/settings", get(admin_settings_page).post(admin_update_settings))
         .route("/admin/mcp", get(admin_mcp_page))
         .route("/admin/mcp/generate", post(admin_mcp_generate))

@@ -240,6 +240,27 @@ pub fn list_providers(conn: &Connection) -> Result<Vec<Provider>, String> {
     .collect()
 }
 
+/// Builds a config for connectivity testing even when the provider is disabled,
+/// so administrators can verify a provider before turning it on.
+pub fn provider_test_config(
+    conn: &Connection,
+    provider_id: i64,
+) -> Result<(Provider, AiConfig), String> {
+    let provider = list_providers(conn)?
+        .into_iter()
+        .find(|provider| provider.id == provider_id)
+        .ok_or("AI 供应商不存在")?;
+    let config = AiConfig::from_profile(
+        AiProtocol::parse(&provider.protocol)?,
+        provider.api_url.clone(),
+        resolve_secret(&provider, conn)?,
+        provider.model.clone(),
+        provider.timeout_seconds,
+        provider.prompt.clone(),
+    );
+    Ok((provider, config))
+}
+
 pub fn ai_config(conn: &Connection, provider_id: Option<i64>) -> Result<(i64, AiConfig), String> {
     let providers = list_providers(conn)?;
     let provider = match provider_id {
@@ -616,6 +637,50 @@ async fn analyze_issue(issue: &IssueRow, config: AiConfig, stale_days: i64) -> A
 
 static RUN_LOCK: Mutex<()> = Mutex::const_new(());
 
+pub fn mark_interrupted_reports(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE ai_analysis_reports
+         SET status = 'error', message = '服务重启，运行中断'
+         WHERE status = 'running'",
+        [],
+    )
+    .map_err(|error| format!("Failed to mark interrupted AI analysis reports: {}", error))
+}
+
+fn update_report_progress(
+    conn: &Connection,
+    report_id: i64,
+    scanned: usize,
+    analyzed: usize,
+    errors: i64,
+) {
+    let _ = conn.execute(
+        "UPDATE ai_analysis_reports SET scanned_count=?1, analyzed_count=?2, error_count=?3 WHERE id=?4 AND status='running'",
+        params![scanned as i64, analyzed as i64, errors, report_id],
+    );
+}
+
+struct ReportGuard {
+    db: Arc<StdMutex<Connection>>,
+    report_id: i64,
+    completed: bool,
+}
+
+impl Drop for ReportGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let conn = self.db.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = conn.execute(
+            "UPDATE ai_analysis_reports
+             SET status = 'error', message = '分析中断或失败，请重新运行'
+             WHERE id = ?1 AND status = 'running'",
+            [self.report_id],
+        );
+    }
+}
+
 pub async fn run(
     db: Arc<StdMutex<Connection>>,
     user_id: i64,
@@ -642,6 +707,11 @@ pub async fn run(
         .map_err(|_| "无法创建分析报告".to_string())?;
         conn.last_insert_rowid()
     };
+    let mut report_guard = ReportGuard {
+        db: db.clone(),
+        report_id,
+        completed: false,
+    };
     let cached = {
         let conn = db.lock().unwrap_or_else(|error| error.into_inner());
         cached_analyses(&conn).unwrap_or_default()
@@ -666,19 +736,19 @@ pub async fn run(
             outcomes.push((issue, analysis.clone()));
         }
     }
+    {
+        let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+        update_report_progress(&conn, report_id, issues.len(), outcomes.len(), errors);
+    }
     if !pending.is_empty() {
         if let Some((_, ref config)) = selected {
             let semaphore = Arc::new(Semaphore::new(2));
             let mut jobs = JoinSet::new();
             for issue in pending {
-                let permit = semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "分析任务取消".to_string())?;
                 let config = config.clone();
+                let semaphore = semaphore.clone();
                 jobs.spawn(async move {
-                    let _permit = permit;
+                    let _permit = semaphore.acquire_owned().await.ok();
                     let analysis = analyze_issue(&issue, config, stale_days).await;
                     (issue, analysis)
                 });
@@ -688,6 +758,8 @@ pub async fn run(
                     Ok(outcome) => outcomes.push(outcome),
                     Err(_) => errors += 1,
                 }
+                let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+                update_report_progress(&conn, report_id, issues.len(), outcomes.len(), errors);
             }
         } else {
             errors += 1;
@@ -695,6 +767,8 @@ pub async fn run(
                 let analysis = heuristic(&issue, stale_days);
                 (issue, analysis)
             }));
+            let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+            update_report_progress(&conn, report_id, issues.len(), outcomes.len(), errors);
         }
     }
     let duplicate_count: i64;
@@ -745,6 +819,7 @@ pub async fn run(
             .commit()
             .map_err(|_| "无法提交分析报告".to_string())?;
     }
+    report_guard.completed = true;
     Ok(report_id)
 }
 
@@ -1117,6 +1192,239 @@ mod tests {
         );
         drop(conn);
         std::env::remove_var("KB_TEST_ISSUE_AI_KEY");
+    }
+
+    #[tokio::test]
+    async fn live_progress_is_written_before_all_concurrent_jobs_finish() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = server_calls.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 8192];
+                    let _ = socket.read(&mut buffer).await;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let body = r#"{"choices":[{"message":{"content":"{\"action\":\"needs_repro\",\"severity\":1,\"impact_scope\":1,\"urgency\":1,\"regression\":0,\"user_reach\":1,\"workaround_penalty\":0,\"confidence\":0.8,\"reason\":\"mock analysis\",\"evidence\":[\"mock evidence\"]}"}}]}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::initialize(&mut conn).unwrap();
+        let admin_id: i64 = conn
+            .query_row("SELECT id FROM users WHERE username='admin'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('progress')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO github_connectors (name,base_url,token) VALUES ('test','https://api.github.com','x')", []).unwrap();
+        let connector_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO github_repos (connector_id,project_id,full_name) VALUES (?1,?2,'org/progress')", params![connector_id, project_id]).unwrap();
+        let repo_id = conn.last_insert_rowid();
+        let total: i64 = 10;
+        for number in 1..=total {
+            conn.execute("INSERT INTO tasks (project_id,title,description,source,github_repo_id,github_issue_number,status) VALUES (?1,?2,'details','github',?3,?4,'todo')", params![project_id, format!("issue {}", number), repo_id, number]).unwrap();
+        }
+        let input = ProviderInput {
+            name: "mock-progress".to_string(),
+            protocol: "openai".to_string(),
+            api_url: format!("http://{}/v1/chat/completions", address),
+            model: "mock".to_string(),
+            timeout_seconds: 5,
+            prompt: DEFAULT_PROMPT.to_string(),
+            secret_ref: "KB_TEST_PROGRESS_AI_KEY".to_string(),
+            secret: String::new(),
+            enabled: true,
+            is_default: true,
+        };
+        std::env::set_var("KB_TEST_PROGRESS_AI_KEY", "test-only");
+        save_provider(&conn, &input, None).unwrap();
+        let db = Arc::new(StdMutex::new(conn));
+        let run_db = db.clone();
+        let handle = tokio::spawn(async move { run(run_db, admin_id, true, None).await });
+
+        let mut first_progress: Option<(i64, usize)> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            {
+                let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(report) = latest_report(&conn, admin_id, true).unwrap() {
+                    if report.status == "running"
+                        && report.analyzed_count > 0
+                        && report.analyzed_count < total
+                    {
+                        first_progress
+                            .get_or_insert((report.analyzed_count, calls.load(Ordering::SeqCst)));
+                    }
+                    if report.status != "running" {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "analysis run did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let report_id = handle.await.unwrap().unwrap();
+        let (_, calls_at_first_progress) =
+            first_progress.expect("expected live progress while jobs were still running");
+        assert!(
+            calls_at_first_progress <= total as usize / 2,
+            "first progress appeared only after {} of {} AI calls",
+            calls_at_first_progress,
+            total
+        );
+
+        let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+        let report = latest_report(&conn, admin_id, true).unwrap().unwrap();
+        assert_eq!(report.id, report_id);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.scanned_count, total);
+        assert_eq!(report.analyzed_count, total);
+        assert_eq!(report.error_count, 0);
+        drop(conn);
+        assert_eq!(calls.load(Ordering::SeqCst), total as usize);
+        std::env::remove_var("KB_TEST_PROGRESS_AI_KEY");
+    }
+
+    #[test]
+    fn provider_test_config_builds_disabled_providers_and_rejects_unknown_ids() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::initialize(&mut conn).unwrap();
+        std::env::set_var("KB_TEST_AI_TEST_KEY", "test-only");
+        let input = ProviderInput {
+            name: "disabled".to_string(),
+            protocol: "openai".to_string(),
+            api_url: "https://api.example.com/v1/chat/completions".to_string(),
+            model: "mock-model".to_string(),
+            timeout_seconds: 7,
+            prompt: DEFAULT_PROMPT.to_string(),
+            secret_ref: "KB_TEST_AI_TEST_KEY".to_string(),
+            secret: String::new(),
+            enabled: false,
+            is_default: false,
+        };
+        save_provider(&conn, &input, None).unwrap();
+        let provider_id: i64 = conn
+            .query_row("SELECT id FROM ai_providers", [], |row| row.get(0))
+            .unwrap();
+        let (provider, config) = provider_test_config(&conn, provider_id).unwrap();
+        assert!(!provider.enabled);
+        assert_eq!(provider.model, "mock-model");
+        assert!(config.cache_key().contains("mock-model"));
+        assert!(ai_config(&conn, Some(provider_id)).is_err());
+        let unknown = match provider_test_config(&conn, provider_id + 100) {
+            Ok(_) => panic!("expected unknown provider id to fail"),
+            Err(error) => error,
+        };
+        assert!(unknown.contains("不存在"));
+        std::env::remove_var("KB_TEST_AI_TEST_KEY");
+    }
+
+    #[test]
+    fn interrupted_reports_and_abandoned_guards_become_errors() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::initialize(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO ai_analysis_reports (status) VALUES ('running')",
+            [],
+        )
+        .unwrap();
+        let boot_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO ai_analysis_reports (status) VALUES ('ok')", [])
+            .unwrap();
+        let ok_id = conn.last_insert_rowid();
+        assert_eq!(mark_interrupted_reports(&conn).unwrap(), 1);
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM ai_analysis_reports WHERE id=?1",
+                [boot_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+
+        conn.execute(
+            "INSERT INTO ai_analysis_reports (status) VALUES ('running')",
+            [],
+        )
+        .unwrap();
+        let abandoned_id = conn.last_insert_rowid();
+        let db = Arc::new(StdMutex::new(conn));
+        {
+            let _guard = ReportGuard {
+                db: db.clone(),
+                report_id: abandoned_id,
+                completed: false,
+            };
+        }
+        let conn = db.lock().unwrap_or_else(|error| error.into_inner());
+        let (status, message): (String, String) = conn
+            .query_row(
+                "SELECT status, message FROM ai_analysis_reports WHERE id=?1",
+                [abandoned_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        assert!(message.contains("中断或失败"));
+        let untouched: String = conn
+            .query_row(
+                "SELECT status FROM ai_analysis_reports WHERE id=?1",
+                [ok_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, "ok");
+    }
+
+    #[test]
+    fn report_progress_updates_running_rows_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::initialize(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO ai_analysis_reports (status) VALUES ('running')",
+            [],
+        )
+        .unwrap();
+        let running_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ai_analysis_reports (status, scanned_count) VALUES ('ok', 5)",
+            [],
+        )
+        .unwrap();
+        let done_id = conn.last_insert_rowid();
+        update_report_progress(&conn, running_id, 10, 4, 1);
+        update_report_progress(&conn, done_id, 99, 99, 99);
+        let (scanned, analyzed, errors, status): (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT scanned_count, analyzed_count, error_count, status FROM ai_analysis_reports WHERE id=?1",
+                [running_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((scanned, analyzed, errors), (10, 4, 1));
+        assert_eq!(status, "running");
+        let done_scanned: i64 = conn
+            .query_row(
+                "SELECT scanned_count FROM ai_analysis_reports WHERE id=?1",
+                [done_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(done_scanned, 5);
     }
 
     #[test]

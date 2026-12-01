@@ -34,11 +34,43 @@
     </section>
     <section class="bg-white rounded-lg shadow overflow-hidden">
         <h2 class="font-semibold text-lg p-5 pb-2">已配置供应商</h2>
+        <p class="text-sm text-slate-600 px-5 pb-3">「测试」会使用当前配置发送一次最小对话请求（可能产生少量调用费用），用于验证地址、密钥与模型是否可用；停用的供应商也可以测试。</p>
         <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3 text-left">名称</th><th class="p-3 text-left">协议 / 模型</th><th class="p-3 text-left">密钥</th><th class="p-3 text-left">状态</th><th class="p-3 text-left">操作</th></tr></thead><tbody>
-        {% for provider in providers %}<tr class="border-t"><td class="p-3 font-medium">{{ provider.name }}</td><td class="p-3">{{ provider.protocol }}<br><span class="text-slate-500">{{ provider.model }}</span></td><td class="p-3">{% if provider.secret_configured %}已配置{% else %}未配置{% endif %}</td><td class="p-3">{% if provider.enabled %}启用{% else %}停用{% endif %}{% if provider.is_default %} · 默认{% endif %}<br><span class="text-xs text-slate-500">{{ provider.timeout_seconds }} 秒</span></td><td class="p-3"><details><summary class="cursor-pointer text-indigo-600">编辑</summary><form action="/admin/ai" method="post" class="grid gap-2 mt-3 min-w-64 text-left"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="provider_id" value="{{ provider.id }}"><input name="name" value="{{ provider.name }}" required class="border rounded p-1"><select name="protocol" class="border rounded p-1"><option value="openai"{% if provider.protocol == "openai" %} selected{% endif %}>OpenAI</option><option value="anthropic"{% if provider.protocol == "anthropic" %} selected{% endif %}>Anthropic</option></select><input name="api_url" value="{{ provider.api_url }}" required class="border rounded p-1"><input name="model" value="{{ provider.model }}" required class="border rounded p-1"><input name="secret_ref" value="{{ provider.secret_ref }}" placeholder="环境变量名称" class="border rounded p-1"><input name="secret" type="password" placeholder="留空保留原密钥" autocomplete="new-password" class="border rounded p-1"><input name="timeout_seconds" type="number" min="5" max="120" value="{{ provider.timeout_seconds }}" class="border rounded p-1"><textarea name="prompt" rows="4" class="border rounded p-1">{{ provider.prompt }}</textarea><label><input type="checkbox" name="enabled" value="1"{% if provider.enabled %} checked{% endif %}> 启用</label><label><input type="checkbox" name="is_default" value="1"{% if provider.is_default %} checked{% endif %}> 默认</label><button class="bg-indigo-600 text-white rounded p-1">保存</button></form><form action="/admin/ai/{{ provider.id }}/delete" method="post" class="mt-2" onsubmit="return confirm('删除此供应商？')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="text-red-600">删除</button></form></details></td></tr>{% endfor %}
+        {% for provider in providers %}<tr class="border-t"><td class="p-3 font-medium">{{ provider.name }}</td><td class="p-3">{{ provider.protocol }}<br><span class="text-slate-500">{{ provider.model }}</span></td><td class="p-3">{% if provider.secret_configured %}已配置{% else %}未配置{% endif %}</td><td class="p-3">{% if provider.enabled %}启用{% else %}停用{% endif %}{% if provider.is_default %} · 默认{% endif %}<br><span class="text-xs text-slate-500">{{ provider.timeout_seconds }} 秒</span></td><td class="p-3 align-top"><div class="flex items-center gap-2"><button type="button" class="text-indigo-600 underline" data-provider-test="{{ provider.id }}" data-csrf="{{ csrf_token }}">测试</button><span id="test-result-{{ provider.id }}" class="text-xs text-slate-500"></span></div><details class="mt-2"><summary class="cursor-pointer text-indigo-600">编辑</summary><form action="/admin/ai" method="post" class="grid gap-2 mt-3 min-w-64 text-left"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="provider_id" value="{{ provider.id }}"><input name="name" value="{{ provider.name }}" required class="border rounded p-1"><select name="protocol" class="border rounded p-1"><option value="openai"{% if provider.protocol == "openai" %} selected{% endif %}>OpenAI</option><option value="anthropic"{% if provider.protocol == "anthropic" %} selected{% endif %}>Anthropic</option></select><input name="api_url" value="{{ provider.api_url }}" required class="border rounded p-1"><input name="model" value="{{ provider.model }}" required class="border rounded p-1"><input name="secret_ref" value="{{ provider.secret_ref }}" placeholder="环境变量名称" class="border rounded p-1"><input name="secret" type="password" placeholder="留空保留原密钥" autocomplete="new-password" class="border rounded p-1"><input name="timeout_seconds" type="number" min="5" max="120" value="{{ provider.timeout_seconds }}" class="border rounded p-1"><textarea name="prompt" rows="4" class="border rounded p-1">{{ provider.prompt }}</textarea><label><input type="checkbox" name="enabled" value="1"{% if provider.enabled %} checked{% endif %}> 启用</label><label><input type="checkbox" name="is_default" value="1"{% if provider.is_default %} checked{% endif %}> 默认</label><button class="bg-indigo-600 text-white rounded p-1">保存</button></form><form action="/admin/ai/{{ provider.id }}/delete" method="post" class="mt-2" onsubmit="return confirm('删除此供应商？')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="text-red-600">删除</button></form></details></td></tr>{% endfor %}
         {% if providers.is_empty() %}<tr><td colspan="5" class="p-8 text-center text-slate-500">尚未配置供应商；智能分诊可先用确定性规则运行。</td></tr>{% endif %}
         </tbody></table></div>
     </section>
 </main>
+<script>
+document.querySelectorAll('[data-provider-test]').forEach(function (button) {
+    button.addEventListener('click', async function () {
+        var id = button.getAttribute('data-provider-test');
+        var result = document.getElementById('test-result-' + id);
+        button.disabled = true;
+        result.className = 'text-xs text-slate-500';
+        result.textContent = '测试中…';
+        try {
+            var response = await fetch('/admin/ai/' + id + '/test', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                body: 'csrf_token=' + encodeURIComponent(button.getAttribute('data-csrf'))
+            });
+            var data = await response.json().catch(function () { return {}; });
+            if (response.ok && data.ok) {
+                result.className = 'text-xs text-green-700';
+                result.textContent = '成功 · ' + data.elapsed_ms + ' ms · ' + data.model + (data.reply ? ' · ' + data.reply : '');
+            } else {
+                result.className = 'text-xs text-red-600';
+                result.textContent = '失败 · ' + (data.error || ('HTTP ' + response.status));
+            }
+        } catch (error) {
+            result.className = 'text-xs text-red-600';
+            result.textContent = '失败 · ' + error;
+        } finally {
+            button.disabled = false;
+        }
+    });
+});
+</script>
 </body>
 </html>
