@@ -4,6 +4,7 @@ mod developer_matching;
 mod feedback;
 mod feishu_report;
 mod github;
+mod investigation;
 mod issue_intelligence;
 mod profile_analysis;
 mod tasks;
@@ -3513,6 +3514,8 @@ struct IntelligenceSettingsForm {
     dev_ai_days: String,
     dev_ai_prompt: String,
     dev_ai_apply_mode: String,
+    ai_investigation_steps: String,
+    ai_deep_investigation_steps: String,
 }
 
 #[derive(Template)]
@@ -3535,6 +3538,8 @@ struct IntelligenceTemplate {
     dev_ai_days: i64,
     dev_ai_prompt: String,
     dev_ai_apply_mode: String,
+    ai_investigation_steps: i64,
+    ai_deep_investigation_steps: i64,
     providers: Vec<issue_intelligence::Provider>,
     csrf_token: String,
     error: Option<String>,
@@ -3868,6 +3873,16 @@ async fn intelligence_page(
     let developer_hours_per_task = get_setting(&db, "developer_hours_per_task")
         .and_then(|value| value.parse().ok())
         .unwrap_or(4);
+    let ai_investigation_steps = investigation::clamp_steps(
+        get_setting(&db, "ai_investigation_steps")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(investigation::DEFAULT_INVESTIGATION_STEPS),
+    );
+    let ai_deep_investigation_steps = investigation::clamp_steps(
+        get_setting(&db, "ai_deep_investigation_steps")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(investigation::DEFAULT_DEEP_INVESTIGATION_STEPS),
+    );
     let dev_ai = profile_analysis::load_settings(&db);
     let providers = issue_intelligence::list_providers(&db).unwrap_or_default();
     Html(
@@ -3892,6 +3907,8 @@ async fn intelligence_page(
             dev_ai_days: dev_ai.days,
             dev_ai_prompt: dev_ai.prompt,
             dev_ai_apply_mode: dev_ai.apply_mode.as_str().to_string(),
+            ai_investigation_steps,
+            ai_deep_investigation_steps,
             providers,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
@@ -4020,12 +4037,33 @@ async fn intelligence_settings(
     {
         return Redirect::to("/tasks/intelligence?error=invalid").into_response();
     }
+    let Ok(ai_investigation_steps) = form.ai_investigation_steps.parse::<i64>() else {
+        return Redirect::to("/tasks/intelligence?error=invalid").into_response();
+    };
+    let Ok(ai_deep_investigation_steps) = form.ai_deep_investigation_steps.parse::<i64>() else {
+        return Redirect::to("/tasks/intelligence?error=invalid").into_response();
+    };
+    if !(3..=30).contains(&ai_investigation_steps)
+        || !(3..=30).contains(&ai_deep_investigation_steps)
+    {
+        return Redirect::to("/tasks/intelligence?error=invalid").into_response();
+    }
     let _ = set_setting(&db, "issue_stale_days", &stale_days.to_string());
     let _ = set_setting(&db, "issue_max_tasks", &max_tasks.to_string());
     let _ = set_setting(
         &db,
         "developer_hours_per_task",
         &developer_hours_per_task.to_string(),
+    );
+    let _ = set_setting(
+        &db,
+        "ai_investigation_steps",
+        &ai_investigation_steps.to_string(),
+    );
+    let _ = set_setting(
+        &db,
+        "ai_deep_investigation_steps",
+        &ai_deep_investigation_steps.to_string(),
     );
     let profile_settings =
         match profile_analysis::parse_settings(&profile_analysis::SettingsInput {
@@ -5852,6 +5890,8 @@ struct TaskDetailTemplate {
     can_comment: bool,
     can_delete_task: bool,
     ai_classification_configured: bool,
+    ai_guidance: String,
+    ai_outputs: Vec<investigation::OutputRow>,
     notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
@@ -6246,6 +6286,8 @@ async fn task_detail_page(
             can_comment: access.can(tasks::ProjectAction::Comment),
             can_delete_task: access.can(tasks::ProjectAction::DeleteTask),
             ai_classification_configured: ai::AiConfig::is_configured(&db),
+            ai_guidance: investigation::get_guidance(&db, task_id).unwrap_or_default(),
+            ai_outputs: investigation::latest_outputs(&db, task_id, 10).unwrap_or_default(),
             notice: decoded_notice(query.notice.as_deref()),
             error: task_error_message(query.error.as_deref()),
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
@@ -6500,6 +6542,283 @@ async fn task_ai_classification_apply(
         Err(error) if error == "无权限编辑任务" => redirect_to_error(&path, "permission"),
         Err(_) => redirect_to_error(&path, "classification_failed"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskAiGuidanceForm {
+    csrf_token: String,
+    guidance: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskAiInvestigateForm {
+    csrf_token: String,
+    deep: Option<String>,
+}
+
+async fn task_ai_guidance(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskAiGuidanceForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let path = format!("/tasks/{}", task_id);
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&path, "csrf");
+    }
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/tasks", "not_found"),
+    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return redirect_to_error(&path, "permission"),
+        };
+    if !access.can(tasks::ProjectAction::EditTask) {
+        return redirect_to_error(&path, "permission");
+    }
+    match investigation::save_guidance(&db, task_id, form.guidance.as_deref().unwrap_or("")) {
+        Ok(_) => redirect_to_notice(&path, "引导说明已保存，AI 动作会重点参考这段内容"),
+        Err(_) => redirect_to_error(&path, "invalid"),
+    }
+}
+
+async fn task_ai_reply(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+    let (task, config, credential, guidance, target) = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+            return json_error(StatusCode::FORBIDDEN, "CSRF 校验失败，请重新打开任务页面");
+        }
+        let task = match tasks::get_task(&db, task_id) {
+            Ok(Some(task)) => task,
+            _ => return json_error(StatusCode::NOT_FOUND, "任务不存在或已被删除"),
+        };
+        let access = match tasks::build_project_access(
+            &db,
+            user.id,
+            task.project_id,
+            user_is_admin(&user),
+        ) {
+            Ok(access) => access,
+            Err(_) => return json_error(StatusCode::FORBIDDEN, "无权限执行该操作"),
+        };
+        if !access.can(tasks::ProjectAction::EditTask) {
+            return json_error(StatusCode::FORBIDDEN, "只有项目负责人或管理员可以使用 AI 动作");
+        }
+        let config = match ai::AiConfig::load(&db) {
+            Ok(config) => config,
+            Err(error) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        let picked = match profile_analysis::pick_credential(&db) {
+            Ok(picked) => picked,
+            Err(error) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        let guidance = investigation::get_guidance(&db, task_id).unwrap_or_default();
+        let target = investigation::task_github_target(&db, task_id).ok().flatten();
+        (task, config, picked.credential, guidance, target)
+    };
+    let Some((full_name, issue_number, issue_url)) = target else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "该任务未关联 GitHub 仓库或 Issue，无法生成回复建议",
+        );
+    };
+    if issue_number <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "该任务缺少 GitHub Issue 编号");
+    }
+
+    match investigation::generate_reply(
+        &config,
+        &credential,
+        &task.title,
+        &full_name,
+        issue_number,
+        &issue_url,
+        &task.description,
+        &guidance,
+    )
+    .await
+    {
+        Ok((reply, requests)) => {
+            let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = investigation::create_output(&conn, task_id, user.id, "reply", &guidance, 0)
+                .and_then(|output_id| {
+                    investigation::finish_output(&conn, output_id, &reply, 0, requests)
+                        .map(|_| output_id)
+                });
+            match saved {
+                Ok(_) => Json(serde_json::json!({ "reply": reply })).into_response(),
+                Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+            }
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error),
+    }
+}
+
+async fn task_ai_investigate(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskAiInvestigateForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+    let deep = matches!(form.deep.as_deref(), Some("1") | Some("true") | Some("deep"));
+    let (task, config, credential, guidance, target, steps_total) = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, &form.csrf_token) {
+            return json_error(StatusCode::FORBIDDEN, "CSRF 校验失败，请重新打开任务页面");
+        }
+        let task = match tasks::get_task(&db, task_id) {
+            Ok(Some(task)) => task,
+            _ => return json_error(StatusCode::NOT_FOUND, "任务不存在或已被删除"),
+        };
+        let access = match tasks::build_project_access(
+            &db,
+            user.id,
+            task.project_id,
+            user_is_admin(&user),
+        ) {
+            Ok(access) => access,
+            Err(_) => return json_error(StatusCode::FORBIDDEN, "无权限执行该操作"),
+        };
+        if !access.can(tasks::ProjectAction::EditTask) {
+            return json_error(StatusCode::FORBIDDEN, "只有项目负责人或管理员可以使用 AI 动作");
+        }
+        if investigation::running_for_task(&db, task_id).unwrap_or(true) {
+            return json_error(StatusCode::CONFLICT, "该任务已有 AI 调研在运行，请等待完成");
+        }
+        let config = match ai::AiConfig::load(&db) {
+            Ok(config) => config,
+            Err(error) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        let picked = match profile_analysis::pick_credential(&db) {
+            Ok(picked) => picked,
+            Err(error) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        let guidance = investigation::get_guidance(&db, task_id).unwrap_or_default();
+        let key = if deep {
+            "ai_deep_investigation_steps"
+        } else {
+            "ai_investigation_steps"
+        };
+        let default_steps = if deep {
+            investigation::DEFAULT_DEEP_INVESTIGATION_STEPS
+        } else {
+            investigation::DEFAULT_INVESTIGATION_STEPS
+        };
+        let steps_total = investigation::clamp_steps(
+            get_setting(&db, key)
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .unwrap_or(default_steps),
+        );
+        let target = investigation::task_github_target(&db, task_id).ok().flatten();
+        (task, config, picked.credential, guidance, target, steps_total)
+    };
+    let Some((full_name, issue_number, issue_url)) = target else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "该任务未关联 GitHub 仓库或 Issue，无法调研代码",
+        );
+    };
+    if issue_number <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "该任务缺少 GitHub Issue 编号");
+    }
+
+    let db = state.db.clone();
+    let output_id = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        match investigation::create_output(
+            &conn,
+            task_id,
+            user.id,
+            "investigation",
+            &guidance,
+            steps_total,
+        ) {
+            Ok(output_id) => output_id,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+        }
+    };
+    tokio::spawn(investigation::run_investigation(
+        db,
+        output_id,
+        config,
+        credential,
+        full_name,
+        issue_number,
+        issue_url,
+        task.title.clone(),
+        task.description.clone(),
+        guidance,
+        steps_total,
+    ));
+    Json(serde_json::json!({
+        "started": true,
+        "output_id": output_id,
+        "steps_total": steps_total,
+    }))
+    .into_response()
+}
+
+async fn task_ai_status(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return json_error(StatusCode::NOT_FOUND, "任务不存在或已被删除"),
+    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return json_error(StatusCode::FORBIDDEN, "无权限执行该操作"),
+        };
+    if !access.can(tasks::ProjectAction::EditTask) {
+        return json_error(StatusCode::FORBIDDEN, "无权限查看 AI 动作结果");
+    }
+    let running = investigation::running_for_task(&db, task_id).unwrap_or(false);
+    let outputs = investigation::latest_outputs(&db, task_id, 10).unwrap_or_default();
+    Json(serde_json::json!({
+        "running": running,
+        "outputs": outputs
+            .iter()
+            .map(|output| {
+                serde_json::json!({
+                    "id": output.id,
+                    "kind": output.kind,
+                    "status": output.status,
+                    "content": output.content,
+                    "steps_total": output.steps_total,
+                    "steps_used": output.steps_used,
+                    "requests_used": output.requests_used,
+                    "message": output.message,
+                    "created_at": output.created_at,
+                    "finished_at": output.finished_at,
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Imported issues accumulate, so an owner needs a way to remove one without
@@ -7523,6 +7842,14 @@ async fn main() {
             );
         }
     }
+    if let Ok(interrupted) = investigation::mark_interrupted_investigations(&conn) {
+        if interrupted > 0 {
+            eprintln!(
+                "Marked {} interrupted task AI investigation(s) as error",
+                interrupted
+            );
+        }
+    }
 
     // 飞书配置 - 请替换为你的实际配置
     let feishu_config = FeishuConfig {
@@ -7603,6 +7930,10 @@ async fn main() {
         .route("/tasks/:id/quick-update", post(task_quick_update))
         .route("/tasks/:id/classify", post(task_ai_classify))
         .route("/tasks/:id/classification", post(task_ai_classification_apply))
+        .route("/tasks/:id/guidance", post(task_ai_guidance))
+        .route("/tasks/:id/ai-reply", post(task_ai_reply))
+        .route("/tasks/:id/ai-investigate", post(task_ai_investigate))
+        .route("/tasks/:id/ai/status", get(task_ai_status))
         .route("/tasks/:id/comment", post(task_comment))
         .route("/tasks/:id/delete", post(task_delete))
         .route("/admin/ai", get(admin_ai_page).post(admin_ai_save))

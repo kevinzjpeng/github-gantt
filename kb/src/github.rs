@@ -7,6 +7,7 @@
 //! onto one knowledge-base project; issues of that repository become tasks.
 
 use crate::tasks::{TaskPriority, TaskStatus};
+use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -197,7 +198,15 @@ pub struct GitHubIssue {
 }
 
 fn truncate_chars(value: &str, maximum: usize) -> String {
-    value.chars().take(maximum).collect()
+    if value.chars().count() <= maximum {
+        return value.to_string();
+    }
+    // The suffix is appended after cutting, so the cut must leave room for it or
+    // column CHECK constraints (e.g. title <= 200) would reject the result.
+    const SUFFIX: &str = "\n…[内容过长已截断]";
+    let cut_length = maximum.saturating_sub(SUFFIX.chars().count());
+    let cut: String = value.chars().take(cut_length).collect();
+    format!("{}{}", cut, SUFFIX)
 }
 
 pub fn sql_now() -> String {
@@ -1232,6 +1241,188 @@ pub async fn fetch_issues(
     }
 
     Ok((issues, true))
+}
+
+/// Bounds for investigation tools so a huge repository cannot blow up the AI
+/// context or the request budget.
+pub const MAX_TREE_ENTRIES: usize = 400;
+pub const MAX_FILE_CHARS: usize = 16 * 1024;
+pub const MAX_ISSUE_COMMENTS: usize = 30;
+pub const MAX_COMMENT_CHARS: usize = 2000;
+pub const MAX_SEARCH_RESULTS: usize = 10;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub size: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueComment {
+    pub author: String,
+    pub created_at: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeSearchHit {
+    pub path: String,
+    pub url: String,
+}
+
+fn encode_repo_path(path: &str) -> String {
+    path.split('/')
+        .map(urlencoding::encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+async fn github_json(
+    client: &reqwest::Client,
+    credential: &Credential,
+    url: &str,
+) -> Result<Value, String> {
+    let response = request(client, url, Some(&credential.token))
+        .send()
+        .await
+        .map_err(|error| format!("无法连接 GitHub API：{}", error))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err("目标不存在（404），可能路径错误或令牌无权限".to_string());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(format!("被 GitHub 限流或权限不足：{}", describe_error(response).await));
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("令牌无效，或该接口需要授权的连接器".to_string());
+    }
+    if !status.is_success() {
+        return Err(describe_error(response).await);
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("GitHub 响应解析失败：{}", error))
+}
+
+pub async fn fetch_repo_tree(
+    client: &reqwest::Client,
+    credential: &Credential,
+    full_name: &str,
+) -> Result<(Vec<TreeEntry>, bool), String> {
+    let url = format!(
+        "{}/repos/{}/git/trees/HEAD?recursive=1",
+        credential.api_base, full_name
+    );
+    let body = github_json(client, credential, &url).await?;
+    let truncated_overall = body["truncated"].as_bool().unwrap_or(false);
+    let mut entries = Vec::new();
+    for item in body["tree"].as_array().cloned().unwrap_or_default() {
+        if item["type"].as_str() != Some("blob") {
+            continue;
+        }
+        entries.push(TreeEntry {
+            path: item["path"].as_str().unwrap_or_default().to_string(),
+            size: item["size"].as_i64(),
+        });
+        if entries.len() >= MAX_TREE_ENTRIES {
+            return Ok((entries, true));
+        }
+    }
+    Ok((entries, truncated_overall))
+}
+
+pub async fn fetch_file_content(
+    client: &reqwest::Client,
+    credential: &Credential,
+    full_name: &str,
+    path: &str,
+) -> Result<String, String> {
+    let url = format!(
+        "{}/repos/{}/contents/{}?ref=HEAD",
+        credential.api_base,
+        full_name,
+        encode_repo_path(path)
+    );
+    let body = github_json(client, credential, &url).await?;
+    if body["encoding"].as_str() != Some("base64") {
+        return Err("文件过大或为二进制，无法直接读取".to_string());
+    }
+    let encoded = body["content"].as_str().unwrap_or_default();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.replace('\n', ""))
+        .map_err(|_| "文件内容解码失败".to_string())?;
+    let text = String::from_utf8_lossy(&decoded);
+    Ok(truncate_chars(&text, MAX_FILE_CHARS))
+}
+
+pub async fn fetch_issue_comments(
+    client: &reqwest::Client,
+    credential: &Credential,
+    full_name: &str,
+    issue_number: i64,
+) -> Result<(Vec<IssueComment>, bool), String> {
+    let url = format!(
+        "{}/repos/{}/issues/{}/comments?per_page=100",
+        credential.api_base, full_name, issue_number
+    );
+    let body = github_json(client, credential, &url).await?;
+    let items = body.as_array().cloned().unwrap_or_default();
+    let truncated = items.len() > MAX_ISSUE_COMMENTS;
+    let comments = items
+        .into_iter()
+        .take(MAX_ISSUE_COMMENTS)
+        .map(|item| IssueComment {
+            author: item["user"]["login"].as_str().unwrap_or("unknown").to_string(),
+            created_at: item["created_at"].as_str().unwrap_or("").to_string(),
+            body: truncate_chars(item["body"].as_str().unwrap_or(""), MAX_COMMENT_CHARS),
+        })
+        .collect();
+    Ok((comments, truncated))
+}
+
+pub async fn search_code(
+    client: &reqwest::Client,
+    credential: &Credential,
+    full_name: &str,
+    query: &str,
+) -> Result<(Vec<CodeSearchHit>, bool), String> {
+    let url = format!("{}/search/code", credential.api_base);
+    let response = request(client, &url, Some(&credential.token))
+        .query(&[
+            ("q", format!("{} repo:{}", query.trim(), full_name)),
+            ("per_page", MAX_SEARCH_RESULTS.to_string()),
+        ])
+        .send()
+        .await
+        .map_err(|error| format!("无法连接 GitHub API：{}", error))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(format!("代码搜索被限流：{}", describe_error(response).await));
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("代码搜索需要授权的连接器（匿名令牌不可用）".to_string());
+    }
+    if !status.is_success() {
+        return Err(describe_error(response).await);
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("GitHub 响应解析失败：{}", error))?;
+    let total = body["total_count"].as_i64().unwrap_or(0);
+    let hits = body["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_SEARCH_RESULTS)
+        .map(|item| CodeSearchHit {
+            path: item["path"].as_str().unwrap_or_default().to_string(),
+            url: item["html_url"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect();
+    Ok((hits, total > MAX_SEARCH_RESULTS as i64))
 }
 
 #[cfg(test)]

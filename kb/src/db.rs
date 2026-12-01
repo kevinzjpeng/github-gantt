@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 13;
+const CURRENT_SCHEMA_VERSION: i64 = 14;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -53,6 +53,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
             12 => ensure_developer_profile_analyses_schema(&transaction).map_err(|error| {
                 format!("Developer profile analysis migration failed: {}", error)
             })?,
+            13 => ensure_task_ai_investigation_schema(&transaction)
+                .map_err(|error| format!("Task AI investigation migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -658,6 +660,32 @@ fn ensure_developer_profile_analyses_schema(conn: &Connection) -> rusqlite::Resu
     )
 }
 
+fn ensure_task_ai_investigation_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "tasks", "ai_guidance", "TEXT NOT NULL DEFAULT ''")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_ai_outputs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('reply', 'investigation')),
+            status TEXT NOT NULL DEFAULT 'running'
+                CHECK(status IN ('running', 'ok', 'error')),
+            guidance TEXT NOT NULL DEFAULT '',
+            provider_id INTEGER,
+            model TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            steps_total INTEGER NOT NULL DEFAULT 0,
+            steps_used INTEGER NOT NULL DEFAULT 0,
+            requests_used INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            finished_at DATETIME,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_ai_outputs_task
+            ON task_ai_outputs(task_id, id);",
+    )
+}
+
 fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS ai_feedback_events (
@@ -717,6 +745,68 @@ fn ensure_feishu_report_schema(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_ai_investigation_upgrade_adds_guidance_and_outputs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('ai')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'investigate me')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch(
+            "DROP TABLE task_ai_outputs;
+             ALTER TABLE tasks DROP COLUMN ai_guidance;
+             PRAGMA user_version = 13",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        let has_guidance: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'ai_guidance'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_guidance, 1);
+
+        conn.execute(
+            "UPDATE tasks SET ai_guidance='focus on the parser module' WHERE id=?1",
+            [task_id],
+        )
+        .unwrap();
+        let guidance: String = conn
+            .query_row("SELECT ai_guidance FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(guidance, "focus on the parser module");
+
+        conn.execute(
+            "INSERT INTO task_ai_outputs (task_id, user_id, kind, status, guidance, steps_total, steps_used)
+             VALUES (?1, NULL, 'investigation', 'ok', 'focus', 10, 4)",
+            [task_id],
+        )
+        .unwrap();
+        let output_id: i64 = conn.last_insert_rowid();
+        conn.execute("DELETE FROM tasks WHERE id=?1", [task_id]).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_ai_outputs WHERE id=?1",
+                [output_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "outputs must cascade with their task");
+    }
 
     #[test]
     fn fresh_migration_is_repeatable_and_preserves_admin() {

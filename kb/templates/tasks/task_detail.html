@@ -29,6 +29,153 @@
             <section class="lg:col-span-2 space-y-6">
                 <div class="bg-white shadow rounded-lg p-5"><h3 class="font-semibold mb-3">任务信息</h3><div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm"><div><span class="text-gray-500">项目：</span><a class="text-blue-700" href="/projects/{{ task.project_id }}">{{ project_name }}</a></div><div><span class="text-gray-500">负责人：</span>{{ assignee_name }}</div><div><span class="text-gray-500">状态：</span>{{ task.status }}</div><div><span class="text-gray-500">优先级：</span>{{ task.priority }}</div><div><span class="text-gray-500">开始：</span>{% match task.start_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">截止：</span>{% match task.due_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">完成：</span>{% match task.completed_at %}{% when Some(value) %}{{ value }}{% when None %}-{% endmatch %}</div><div><span class="text-gray-500">创建人：</span>{{ task.created_by_name }}</div>{% if let Some(url) = task.github_url %}<div class="md:col-span-2 border-t pt-3"><span class="text-gray-500">GitHub：</span><a class="text-blue-700 hover:underline" href="{{ url }}" target="_blank" rel="noopener">在 GitHub 查看该 issue</a>{% if let Some(stamp) = task.github_synced_at %}<span class="text-xs text-gray-500"> · 最近同步 {{ stamp }}（UTC）</span>{% endif %}<p class="text-xs text-gray-500 mt-1">同步任务的标题、描述、状态、优先级和指派人以 GitHub 为准；所属项目与起止日期由本地掌握。</p></div>{% endif %}</div><div class="mt-4"><h4 class="font-medium mb-2">描述</h4><pre class="whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">{{ task.description }}</pre></div>{% if can_delete_task %}<div class="mt-4 pt-4 border-t flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"><p class="text-xs text-gray-500">删除会连同评论与动态一起移除。注意：只要该仓库仍在观察，来自 GitHub 的这条 issue 下一轮同步会再被导入。</p><form action="/tasks/{{ task.id }}/delete" method="post" onsubmit="return confirm('确定删除该任务？此操作不可撤销。')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-3 py-1.5 bg-red-600 text-white rounded text-sm hover:bg-red-700">删除任务</button></form></div>{% endif %}</div>
                 {% if can_edit_fields %}<div class="bg-white shadow rounded-lg p-5">
+                    <h3 class="font-semibold">AI 引导与调研</h3>
+                    <div class="mt-3">
+                        <label class="block text-sm mb-1" for="ai-guidance-input">引导说明（给 AI 的人工提示）</label>
+                        <textarea id="ai-guidance-input" name="guidance" rows="3" maxlength="2000" class="w-full border-gray-300 rounded" placeholder="例如：怀疑是会话超时问题，重点看 reconnect 逻辑；回复建议里请说明复现步骤">{{ ai_guidance }}</textarea>
+                        <div class="mt-2 flex flex-col sm:flex-row sm:items-center gap-3">
+                            <form action="/tasks/{{ task.id }}/guidance" method="post">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                <button class="px-4 py-2 bg-slate-800 text-white rounded text-sm hover:bg-slate-900">保存引导说明</button>
+                            </form>
+                            <p class="text-xs text-gray-500">保存后，回复建议与代码调研都会把这段内容作为重点参考。</p>
+                        </div>
+                    </div>
+                    <div class="mt-5 pt-4 border-t">
+                        <div class="flex flex-wrap gap-2">
+                            <button id="ai-reply-button" type="button" class="px-4 py-2 bg-teal-600 text-white rounded text-sm hover:bg-teal-700 disabled:opacity-50"{% if !ai_classification_configured %} disabled{% endif %}>生成回复建议</button>
+                            <button id="ai-investigate-button" type="button" class="px-4 py-2 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700 disabled:opacity-50"{% if !ai_classification_configured %} disabled{% endif %}>AI 调研代码</button>
+                            <button id="ai-deep-investigate-button" type="button" class="px-4 py-2 bg-purple-600 text-white rounded text-sm hover:bg-purple-700 disabled:opacity-50"{% if !ai_classification_configured %} disabled{% endif %}>30 步深度调研</button>
+                        </div>
+                        {% if !ai_classification_configured %}<p class="mt-2 text-sm text-amber-700">AI 连接尚未配置，请先让管理员在系统设置中完成配置。</p>{% endif %}
+                        <p class="mt-2 text-xs text-gray-500">回复建议会把 Issue 正文、评论与引导说明发给 AI，只生成建议文本，不写回 GitHub。代码调研会让 AI 分步读取仓库文件、Issue 评论与代码搜索结果后输出根因分析报告；调研步数上限由管理员在分诊参数中配置。</p>
+                        <p id="ai-action-error" role="alert" class="hidden mt-3 bg-red-50 border border-red-200 text-red-700 rounded px-3 py-2 text-sm"></p>
+                        <div id="ai-reply-result" class="hidden mt-4 border-t pt-4">
+                            <div class="flex items-center justify-between"><span class="text-sm font-medium">回复建议</span><button id="ai-reply-copy" type="button" class="px-3 py-1.5 border border-gray-300 rounded text-sm hover:bg-gray-50">复制</button></div>
+                            <pre id="ai-reply-content" class="mt-2 whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm"></pre>
+                        </div>
+                        <div id="ai-investigation-progress" class="hidden mt-4 border-t pt-4">
+                            <div class="flex items-center gap-2 text-sm text-indigo-700"><span class="animate-pulse">●</span><span id="ai-investigation-text">调研进行中…</span></div>
+                        </div>
+                    </div>
+                    <div class="mt-5 pt-4 border-t">
+                        <h4 class="font-medium">AI 输出记录</h4>
+                        <div class="space-y-3 mt-3">
+                        {% for output in ai_outputs %}
+                            <details class="border rounded p-3">
+                                <summary class="cursor-pointer text-sm">
+                                    {% if output.kind == "reply" %}回复建议{% else %}代码调研{% endif %}
+                                    · {% if output.status == "running" %}<span class="text-indigo-600">运行中</span>{% else if output.status == "error" %}<span class="text-red-600">失败</span>{% else %}<span class="text-green-700">完成</span>{% endif %}
+                                    · {{ output.created_at }}
+                                    {% if output.kind == "investigation" %} · {{ output.steps_used }}/{{ output.steps_total }} 步 · GitHub 请求 {{ output.requests_used }}{% endif %}
+                                </summary>
+                                {% if output.status == "running" %}<p class="mt-2 text-sm text-indigo-600">正在运行，完成后会自动刷新本页。</p>{% else if output.status == "error" %}<p class="mt-2 text-sm text-red-600">{{ output.message }}</p>{% else %}<pre class="mt-2 whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">{{ output.content }}</pre>{% endif %}
+                            </details>
+                        {% endfor %}
+                        {% if ai_outputs.is_empty() %}<p class="text-sm text-gray-500">暂无 AI 输出记录。</p>{% endif %}
+                        </div>
+                    </div>
+                </div>
+                <script>
+                (() => {
+                    const taskId = '{{ task.id }}';
+                    const csrf = '{{ csrf_token }}';
+                    const replyButton = document.getElementById('ai-reply-button');
+                    const investigateButton = document.getElementById('ai-investigate-button');
+                    const deepButton = document.getElementById('ai-deep-investigate-button');
+                    const errorBox = document.getElementById('ai-action-error');
+                    const replyResult = document.getElementById('ai-reply-result');
+                    const replyContent = document.getElementById('ai-reply-content');
+                    const replyCopy = document.getElementById('ai-reply-copy');
+                    const progressBox = document.getElementById('ai-investigation-progress');
+                    const progressText = document.getElementById('ai-investigation-text');
+
+                    const setButtons = (disabled) => { replyButton.disabled = disabled; investigateButton.disabled = disabled; deepButton.disabled = disabled; };
+                    const showError = (message) => { errorBox.textContent = message; errorBox.classList.remove('hidden'); };
+                    const hideError = () => errorBox.classList.add('hidden');
+
+                    const poll = () => {
+                        fetch(`/tasks/${taskId}/ai/status`)
+                            .then(response => { if (!response.ok) throw new Error('状态查询失败'); return response.json(); })
+                            .then(data => {
+                                if (!data.running) { window.location.reload(); return; }
+                                const running = (data.outputs || []).find(output => output.status === 'running');
+                                if (running) progressText.textContent = `第 ${running.steps_used}/${running.steps_total} 步 · 最近动作：${running.message || '…'}`;
+                                setTimeout(poll, 3000);
+                            })
+                            .catch(() => setTimeout(poll, 5000));
+                    };
+
+                    replyButton.addEventListener('click', async () => {
+                        setButtons(true);
+                        replyButton.textContent = '生成中…';
+                        hideError();
+                        replyResult.classList.add('hidden');
+                        try {
+                            const response = await fetch(`/tasks/${taskId}/ai-reply`, {
+                                method: 'POST',
+                                body: new URLSearchParams({ csrf_token: csrf })
+                            });
+                            const payload = await response.json();
+                            if (!response.ok) throw new Error(payload.error || '生成回复建议失败');
+                            replyContent.textContent = payload.reply;
+                            replyResult.classList.remove('hidden');
+                        } catch (error) {
+                            showError(error.message);
+                        } finally {
+                            replyButton.disabled = false;
+                            replyButton.textContent = '生成回复建议';
+                        }
+                    });
+
+                    replyCopy.addEventListener('click', async () => {
+                        try {
+                            await navigator.clipboard.writeText(replyContent.textContent);
+                            replyCopy.textContent = '已复制';
+                            setTimeout(() => { replyCopy.textContent = '复制'; }, 1500);
+                        } catch {
+                            showError('复制失败，请手动选择文本复制');
+                        }
+                    });
+
+                    const startInvestigation = (deep) => async () => {
+                        setButtons(true);
+                        investigateButton.textContent = deep ? '深度调研中…' : '调研中…';
+                        hideError();
+                        replyResult.classList.add('hidden');
+                        progressBox.classList.remove('hidden');
+                        progressText.textContent = '正在启动调研…';
+                        const body = new URLSearchParams({ csrf_token: csrf });
+                        if (deep) body.set('deep', '1');
+                        try {
+                            const response = await fetch(`/tasks/${taskId}/ai-investigate`, { method: 'POST', body });
+                            const payload = await response.json();
+                            if (!response.ok) throw new Error(payload.error || '启动调研失败');
+                            poll();
+                        } catch (error) {
+                            progressBox.classList.add('hidden');
+                            investigateButton.textContent = 'AI 调研代码';
+                            setButtons(false);
+                            showError(error.message);
+                        }
+                    };
+                    investigateButton.addEventListener('click', startInvestigation(false));
+                    deepButton.addEventListener('click', startInvestigation(true));
+
+                    // Reloaded page or another tab: resume polling when something is running.
+                    fetch(`/tasks/${taskId}/ai/status`)
+                        .then(response => response.ok ? response.json() : null)
+                        .then(data => {
+                            if (data && data.running) {
+                                setButtons(true);
+                                progressBox.classList.remove('hidden');
+                                poll();
+                            }
+                        })
+                        .catch(() => {});
+                })();
+                </script>
+                <div class="bg-white shadow rounded-lg p-5">
                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                         <div><h3 class="font-semibold">AI 分类建议</h3><p class="text-xs text-gray-500 mt-1">根据任务内容建议状态和优先级，确认后才会应用。</p></div>
                         <button id="ai-classify-button" type="button" class="px-4 py-2 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700 disabled:opacity-50"{% if !ai_classification_configured %} disabled{% endif %}>生成建议</button>
