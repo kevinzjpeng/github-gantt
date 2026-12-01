@@ -5,6 +5,7 @@ mod feedback;
 mod feishu_report;
 mod github;
 mod issue_intelligence;
+mod profile_analysis;
 mod tasks;
 mod triage;
 
@@ -3502,6 +3503,14 @@ struct IntelligenceSettingsForm {
     stale_days: String,
     max_tasks: String,
     developer_hours_per_task: String,
+    dev_ai_enabled: String,
+    dev_ai_provider_id: String,
+    dev_ai_max_repos: String,
+    dev_ai_max_commits: String,
+    dev_ai_max_prs: String,
+    dev_ai_days: String,
+    dev_ai_prompt: String,
+    dev_ai_apply_mode: String,
 }
 
 #[derive(Template)]
@@ -3516,6 +3525,15 @@ struct IntelligenceTemplate {
     stale_days: i64,
     max_tasks: i64,
     developer_hours_per_task: i64,
+    dev_ai_enabled: bool,
+    dev_ai_provider_id: String,
+    dev_ai_max_repos: usize,
+    dev_ai_max_commits: usize,
+    dev_ai_max_prs: usize,
+    dev_ai_days: i64,
+    dev_ai_prompt: String,
+    dev_ai_apply_mode: String,
+    providers: Vec<issue_intelligence::Provider>,
     csrf_token: String,
     error: Option<String>,
     notice: Option<String>,
@@ -3532,11 +3550,28 @@ struct DeveloperProfileForm {
     github_login: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct DeveloperAiRunForm {
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeveloperAiDecisionForm {
+    csrf_token: String,
+}
+
+struct DeveloperCard {
+    profile: developer_matching::ProfileView,
+    analysis: Option<profile_analysis::AnalysisView>,
+    avatar_url: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "tasks/developers.html")]
 struct DevelopersTemplate {
     current_user: Option<User>,
-    profiles: Vec<developer_matching::ProfileView>,
+    cards: Vec<DeveloperCard>,
+    ai_enabled: bool,
     developer_hours_per_task: i64,
     csrf_token: String,
     error: Option<String>,
@@ -3761,6 +3796,8 @@ async fn intelligence_page(
     let developer_hours_per_task = get_setting(&db, "developer_hours_per_task")
         .and_then(|value| value.parse().ok())
         .unwrap_or(4);
+    let dev_ai = profile_analysis::load_settings(&db);
+    let providers = issue_intelligence::list_providers(&db).unwrap_or_default();
     Html(
         IntelligenceTemplate {
             current_user: Some(user),
@@ -3772,6 +3809,18 @@ async fn intelligence_page(
             stale_days,
             max_tasks,
             developer_hours_per_task,
+            dev_ai_enabled: dev_ai.enabled,
+            dev_ai_provider_id: dev_ai
+                .provider_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            dev_ai_max_repos: dev_ai.max_repos,
+            dev_ai_max_commits: dev_ai.max_commits,
+            dev_ai_max_prs: dev_ai.max_prs,
+            dev_ai_days: dev_ai.days,
+            dev_ai_prompt: dev_ai.prompt,
+            dev_ai_apply_mode: dev_ai.apply_mode.as_str().to_string(),
+            providers,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
             notice: decoded_notice(query.notice.as_deref()),
@@ -3841,6 +3890,27 @@ async fn intelligence_settings(
         "developer_hours_per_task",
         &developer_hours_per_task.to_string(),
     );
+    let profile_settings =
+        match profile_analysis::parse_settings(&profile_analysis::SettingsInput {
+            enabled: form.dev_ai_enabled == "1",
+            provider_id: form.dev_ai_provider_id,
+            max_repos: form.dev_ai_max_repos,
+            max_commits: form.dev_ai_max_commits,
+            max_prs: form.dev_ai_max_prs,
+            days: form.dev_ai_days,
+            prompt: form.dev_ai_prompt,
+            apply_mode: form.dev_ai_apply_mode,
+        }) {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!("Developer profile AI settings rejected: {}", error);
+                return Redirect::to("/tasks/intelligence?error=invalid").into_response();
+            }
+        };
+    if let Err(error) = profile_analysis::save_settings(&db, &profile_settings) {
+        eprintln!("Developer profile AI settings save failed: {}", error);
+        return Redirect::to("/tasks/intelligence?error=invalid").into_response();
+    }
     Redirect::to("/tasks/intelligence").into_response()
 }
 
@@ -4056,14 +4126,48 @@ async fn developers_page(
     let developer_hours_per_task = get_setting(&db, "developer_hours_per_task")
         .and_then(|value| value.parse().ok())
         .unwrap_or(4);
+    let analyses = profile_analysis::latest_analyses(&db).unwrap_or_default();
+    let avatars: std::collections::HashMap<i64, String> = db
+        .prepare("SELECT id, avatar_url FROM users WHERE COALESCE(TRIM(avatar_url), '') != ''")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    let cards = developer_matching::list_profiles(&db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|profile| {
+            let analysis = analyses
+                .iter()
+                .find(|analysis| analysis.user_id == profile.user_id)
+                .cloned();
+            let avatar_url = avatars.get(&profile.user_id).cloned();
+            DeveloperCard {
+                profile,
+                analysis,
+                avatar_url,
+            }
+        })
+        .collect();
     Html(
         DevelopersTemplate {
             current_user: Some(user),
-            profiles: developer_matching::list_profiles(&db).unwrap_or_default(),
+            cards,
+            ai_enabled: profile_analysis::load_settings(&db).enabled,
             developer_hours_per_task,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
-            notice: decoded_notice(query.notice.as_deref()),
+            notice: match query.notice.as_deref() {
+                Some("ai_done") => {
+                    Some("AI 画像分析完成，草稿已生成，请在成员卡片中确认应用".to_string())
+                }
+                Some("ai_applied") => {
+                    Some("已应用 AI 画像草稿：技能标签已合并，备注已更新".to_string())
+                }
+                Some("ai_dismissed") => Some("已忽略该 AI 画像草稿".to_string()),
+                other => decoded_notice(other),
+            },
         }
         .render()
         .unwrap(),
@@ -4142,6 +4246,100 @@ async fn developer_profile_save(
         }
     }
     Redirect::to("/tasks/developers?notice=saved").into_response()
+}
+
+async fn developer_ai_analyze(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(target_user_id): Path<i64>,
+    Form(form): Form<DeveloperAiRunForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !verify_csrf(&db, &jar, &form.csrf_token) {
+            return Redirect::to("/tasks/developers?error=csrf").into_response();
+        }
+        if !user_is_admin(&user) && user.id != target_user_id {
+            return Redirect::to("/tasks/developers?error=permission").into_response();
+        }
+        let has_login = db
+            .query_row(
+                "SELECT github_login FROM users WHERE id=?1",
+                [target_user_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|login| !login.trim().is_empty())
+            .unwrap_or(false);
+        if !has_login {
+            return Redirect::to("/tasks/developers?error=github_missing").into_response();
+        }
+        if !profile_analysis::load_settings(&db).enabled {
+            return Redirect::to("/tasks/developers?error=ai_disabled").into_response();
+        }
+    }
+    match profile_analysis::run(
+        state.db.clone(),
+        user.id,
+        user_is_admin(&user),
+        target_user_id,
+    )
+    .await
+    {
+        Ok(_) => Redirect::to("/tasks/developers?notice=ai_done").into_response(),
+        Err(error) => {
+            eprintln!("Developer profile analysis failed: {}", error);
+            Redirect::to("/tasks/developers?error=ai_failed").into_response()
+        }
+    }
+}
+
+async fn developer_ai_apply(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(analysis_id): Path<i64>,
+    Form(form): Form<DeveloperAiDecisionForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/tasks/developers?error=csrf").into_response();
+    }
+    match profile_analysis::apply_analysis(&db, analysis_id, user.id, user_is_admin(&user)) {
+        Ok(()) => Redirect::to("/tasks/developers?notice=ai_applied").into_response(),
+        Err(error) => {
+            eprintln!("Developer profile draft apply failed: {}", error);
+            Redirect::to("/tasks/developers?error=ai_failed").into_response()
+        }
+    }
+}
+
+async fn developer_ai_dismiss(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Path(analysis_id): Path<i64>,
+    Form(form): Form<DeveloperAiDecisionForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/tasks/developers?error=csrf").into_response();
+    }
+    match profile_analysis::dismiss_analysis(&db, analysis_id, user.id, user_is_admin(&user)) {
+        Ok(()) => Redirect::to("/tasks/developers?notice=ai_dismissed").into_response(),
+        Err(error) => {
+            eprintln!("Developer profile draft dismiss failed: {}", error);
+            Redirect::to("/tasks/developers?error=ai_failed").into_response()
+        }
+    }
 }
 
 async fn admin_settings_page(
@@ -5562,6 +5760,11 @@ fn task_error_message(error: Option<&str>) -> Option<String> {
             Some("GitHub 账号格式不正确（仅字母、数字和单个连字符，最长 39 位）".to_string())
         }
         Some("github_taken") => Some("该 GitHub 账号已绑定到其他成员".to_string()),
+        Some("github_missing") => Some("该成员尚未绑定 GitHub 账号".to_string()),
+        Some("ai_disabled") => {
+            Some("画像 AI 分析未启用，请在智能分诊页的「分诊参数」中开启".to_string())
+        }
+        Some("ai_failed") => Some("画像 AI 分析失败，详情见成员卡片上的分析状态".to_string()),
         _ => None,
     }
 }
@@ -7237,6 +7440,12 @@ async fn main() {
         .route("/tasks/calibration/run", post(calibration_run))
         .route("/tasks/triage/:id/review", post(triage_review))
         .route("/tasks/developers", get(developers_page).post(developer_profile_save))
+        .route("/tasks/developers/:user_id/ai-analyze", post(developer_ai_analyze))
+        .route("/tasks/developers/analyses/:id/apply", post(developer_ai_apply))
+        .route(
+            "/tasks/developers/analyses/:id/dismiss",
+            post(developer_ai_dismiss),
+        )
         .route("/teams", get(teams_page).post(team_create))
         .route("/teams/:id/members/add", post(team_member_add))
         .route("/teams/:id/members/:user_id/remove", post(team_member_remove))

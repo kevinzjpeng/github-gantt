@@ -32,39 +32,90 @@
         <h2 class="text-lg font-semibold">匹配依据</h2>
         <p class="text-sm text-slate-600 mt-2">技能标签用于匹配 Issue 文本；空闲度同时考虑全局未完成任务、按优先级加权的负载、每周容量和 WIP 上限；历史表现只统计近 180 天同仓库已完成任务。当前单任务容量估算为 {{ developer_hours_per_task }} 小时，可在智能分诊参数中调整。</p>
         <p class="text-sm text-slate-500 mt-2">容量或 WIP 填 0 表示不限制。匹配结果只是建议，不会自动修改任务负责人。</p>
+        {% if !ai_enabled %}<p class="text-sm text-slate-500 mt-2">画像 AI 分析当前未启用，可在智能分诊页的「分诊参数」中开启。</p>{% endif %}
     </section>
     <section class="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
-        {% for profile in profiles %}
+        {% for card in cards %}
         <article class="bg-white rounded-lg shadow p-5 space-y-3">
             <div class="flex items-start justify-between gap-3">
-                <div><h2 class="font-semibold">{{ profile.display_name }}</h2><p class="text-xs text-slate-500">{{ profile.username }}</p><p class="text-xs text-slate-500">{% if let Some(login) = profile.github_login %}GitHub @{{ login }}{% else %}<span class="text-slate-400">GitHub 未绑定</span>{% endif %}</p></div>
-                <span class="text-xs px-2 py-1 rounded bg-slate-100 text-slate-600">{{ profile.open_tasks }} 项未完成</span>
+                <div class="flex items-center gap-3 min-w-0">
+                    {% if let Some(avatar) = card.avatar_url %}
+                    <img src="{{ avatar }}" alt="{{ card.profile.display_name }}" class="w-10 h-10 rounded-full object-cover shrink-0">
+                    {% else %}
+                    <div class="w-10 h-10 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-sm font-semibold shrink-0">{{ card.profile.display_name.chars().next().unwrap_or('?') }}</div>
+                    {% endif %}
+                    <div class="min-w-0"><h2 class="font-semibold">{{ card.profile.display_name }}</h2><p class="text-xs text-slate-500">{{ card.profile.username }}</p><p class="text-xs text-slate-500">{% if let Some(login) = card.profile.github_login %}GitHub @{{ login }}{% else %}<span class="text-slate-400">GitHub 未绑定</span>{% endif %}</p></div>
+                </div>
+                <span class="text-xs px-2 py-1 rounded bg-slate-100 text-slate-600">{{ card.profile.open_tasks }} 项未完成</span>
             </div>
             <div class="grid grid-cols-3 gap-2 text-center text-xs">
-                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">加权负载</p><p class="font-semibold">{{ profile.weighted_load }}</p></div>
-                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">逾期</p><p class="font-semibold">{{ profile.overdue_tasks }}</p></div>
-                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">已完成</p><p class="font-semibold">{{ profile.completed_tasks }}</p></div>
+                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">加权负载</p><p class="font-semibold">{{ card.profile.weighted_load }}</p></div>
+                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">逾期</p><p class="font-semibold">{{ card.profile.overdue_tasks }}</p></div>
+                <div class="bg-slate-50 rounded p-2"><p class="text-slate-500">已完成</p><p class="font-semibold">{{ card.profile.completed_tasks }}</p></div>
             </div>
             <div class="border rounded p-3 text-xs text-slate-600">
                 <p class="font-medium text-slate-700 mb-1">派单反馈回流</p>
-                <p>被推荐 {{ profile.assignment_suggestions }} 次 · 采纳 {{ profile.accepted_assignments }} 次 · 采纳后完成 {{ profile.completed_assignments }} 次</p>
+                <p>被推荐 {{ card.profile.assignment_suggestions }} 次 · 采纳 {{ card.profile.accepted_assignments }} 次 · 采纳后完成 {{ card.profile.completed_assignments }} 次</p>
                 <p class="mt-1 text-slate-500">完成任务会同步进入同仓库历史表现；拒绝与改派不会计为采纳。</p>
             </div>
-            <div><p class="text-xs text-slate-500 mb-1">技能标签</p><div class="flex flex-wrap gap-1">{% for skill in profile.skills %}<span class="text-xs bg-indigo-50 text-indigo-700 px-2 py-1 rounded">{{ skill }}</span>{% endfor %}{% if profile.skills.is_empty() %}<span class="text-xs text-slate-400">未声明</span>{% endif %}</div></div>
-            <p class="text-xs text-slate-600">每周容量 {% if profile.weekly_capacity_hours == 0 %}不限{% else %}{{ profile.weekly_capacity_hours }} 小时{% endif %} · WIP {% if profile.wip_limit == 0 %}不限{% else %}{{ profile.wip_limit }}{% endif %}</p>
-            {% if !profile.notes.is_empty() %}<p class="text-sm text-slate-600">{{ profile.notes }}</p>{% endif %}
-            {% if let Some(user) = current_user %}{% if user.role == "admin" || user.id == profile.user_id %}
+            <div><p class="text-xs text-slate-500 mb-1">技能标签</p><div class="flex flex-wrap gap-1">{% for skill in card.profile.skills %}<span class="text-xs bg-indigo-50 text-indigo-700 px-2 py-1 rounded">{{ skill }}</span>{% endfor %}{% if card.profile.skills.is_empty() %}<span class="text-xs text-slate-400">未声明</span>{% endif %}</div></div>
+            <p class="text-xs text-slate-600">每周容量 {% if card.profile.weekly_capacity_hours == 0 %}不限{% else %}{{ card.profile.weekly_capacity_hours }} 小时{% endif %} · WIP {% if card.profile.wip_limit == 0 %}不限{% else %}{{ card.profile.wip_limit }}{% endif %}</p>
+            {% if !card.profile.notes.is_empty() %}<p class="text-sm text-slate-600">{{ card.profile.notes }}</p>{% endif %}
+
+            <div class="border rounded p-3 text-sm space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                    <p class="font-medium text-slate-700">AI 画像分析</p>
+                    {% if let Some(analysis) = card.analysis %}{% if analysis.ok %}<span class="text-xs px-2 py-0.5 rounded {% if analysis.applied %}bg-green-50 text-green-700{% else %}bg-amber-50 text-amber-700{% endif %}">{% if analysis.applied %}已应用{% else %}草稿待确认{% endif %}</span>{% else %}<span class="text-xs px-2 py-0.5 rounded bg-red-50 text-red-700">分析失败</span>{% endif %}{% endif %}
+                </div>
+                {% if card.profile.github_login.is_some() && ai_enabled %}
+                    {% if let Some(user) = current_user %}{% if user.role == "admin" || user.id == card.profile.user_id %}
+                    <form action="/tasks/developers/{{ card.profile.user_id }}/ai-analyze" method="post">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button class="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs">基于 GitHub 活动分析画像</button>
+                    </form>
+                    {% endif %}{% endif %}
+                {% else if card.profile.github_login.is_none() %}
+                    <p class="text-xs text-slate-500">绑定 GitHub 账号后可运行 AI 画像分析。</p>
+                {% else %}
+                    <p class="text-xs text-slate-500">AI 画像分析未启用，请联系管理员在智能分诊页开启。</p>
+                {% endif %}
+                {% if let Some(analysis) = card.analysis %}
+                    <div class="text-xs text-slate-500">@{{ analysis.github_login }} · {{ analysis.created_at }}{% if !analysis.stats_label.is_empty() %} · {{ analysis.stats_label }}{% endif %}</div>
+                    {% if analysis.ok %}
+                        {% if !analysis.skills.is_empty() %}<div class="flex flex-wrap gap-1">{% for skill in analysis.skills %}<span class="text-xs bg-slate-100 text-slate-700 px-2 py-1 rounded">{{ skill }}</span>{% endfor %}</div>{% endif %}
+                        {% if !analysis.notes.is_empty() %}<p class="text-xs text-slate-600 whitespace-pre-line">{{ analysis.notes }}</p>{% endif %}
+                        {% if !analysis.applied %}
+                            {% if let Some(user) = current_user %}{% if user.role == "admin" || user.id == card.profile.user_id %}
+                            <div class="flex items-center gap-3 pt-1">
+                                <form action="/tasks/developers/analyses/{{ analysis.id }}/apply" method="post" onsubmit="return confirm('应用该草稿？技能标签会合并进画像，备注会被替换。')">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <button class="px-3 py-1.5 bg-green-600 text-white rounded text-xs">应用草稿</button>
+                                </form>
+                                <form action="/tasks/developers/analyses/{{ analysis.id }}/dismiss" method="post" onsubmit="return confirm('忽略该草稿？忽略后不再显示。')">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <button class="px-3 py-1.5 border rounded text-xs text-slate-600">忽略</button>
+                                </form>
+                            </div>
+                            {% endif %}{% endif %}
+                        {% endif %}
+                    {% else %}
+                        {% if let Some(message) = analysis.error %}<p class="text-xs text-red-600">{{ message }}</p>{% endif %}
+                    {% endif %}
+                {% endif %}
+            </div>
+
+            {% if let Some(user) = current_user %}{% if user.role == "admin" || user.id == card.profile.user_id %}
             <details class="border-t pt-3"><summary class="cursor-pointer text-sm text-indigo-600">编辑画像</summary>
                 <form action="/tasks/developers" method="post" class="grid gap-3 mt-3 text-sm">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <input type="hidden" name="user_id" value="{{ profile.user_id }}">
-                    <label>技能标签（逗号分隔）<input name="skills" value="{{ profile.skills_text }}" maxlength="500" class="mt-1 w-full border rounded p-2" placeholder="Rust, Linux, Camera"></label>
-                    <label>GitHub 账号（用于自动指派 issue）<input name="github_login" value="{{ profile.github_login_text() }}" maxlength="39" class="mt-1 w-full border rounded p-2" placeholder="例如 TSTC123"></label>
+                    <input type="hidden" name="user_id" value="{{ card.profile.user_id }}">
+                    <label>技能标签（逗号分隔）<input name="skills" value="{{ card.profile.skills_text }}" maxlength="500" class="mt-1 w-full border rounded p-2" placeholder="Rust, Linux, Camera"></label>
+                    <label>GitHub 账号（用于自动指派 issue）<input name="github_login" value="{{ card.profile.github_login_text() }}" maxlength="39" class="mt-1 w-full border rounded p-2" placeholder="例如 TSTC123"></label>
                     <div class="grid grid-cols-2 gap-3">
-                        <label>每周容量（小时）<input name="weekly_capacity_hours" type="number" min="0" max="80" value="{{ profile.weekly_capacity_hours }}" class="mt-1 w-full border rounded p-2"></label>
-                        <label>WIP 上限<input name="wip_limit" type="number" min="0" max="20" value="{{ profile.wip_limit }}" class="mt-1 w-full border rounded p-2"></label>
+                        <label>每周容量（小时）<input name="weekly_capacity_hours" type="number" min="0" max="80" value="{{ card.profile.weekly_capacity_hours }}" class="mt-1 w-full border rounded p-2"></label>
+                        <label>WIP 上限<input name="wip_limit" type="number" min="0" max="20" value="{{ card.profile.wip_limit }}" class="mt-1 w-full border rounded p-2"></label>
                     </div>
-                    <label>备注<textarea name="notes" rows="3" maxlength="500" class="mt-1 w-full border rounded p-2">{{ profile.notes }}</textarea></label>
+                    <label>备注<textarea name="notes" rows="3" maxlength="500" class="mt-1 w-full border rounded p-2">{{ card.profile.notes }}</textarea></label>
                     <button class="px-4 py-2 bg-indigo-600 text-white rounded">保存画像</button>
                 </form>
             </details>

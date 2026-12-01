@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 12;
+const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -50,6 +50,9 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Team migration failed: {}", error))?,
             11 => ensure_user_github_login_schema(&transaction)
                 .map_err(|error| format!("GitHub login migration failed: {}", error))?,
+            12 => ensure_developer_profile_analyses_schema(&transaction).map_err(|error| {
+                format!("Developer profile analysis migration failed: {}", error)
+            })?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -632,6 +635,29 @@ fn ensure_user_github_login_schema(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn ensure_developer_profile_analyses_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS developer_profile_analyses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            github_login TEXT NOT NULL,
+            provider_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'ok',
+            skills_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            stats_json TEXT NOT NULL DEFAULT '{}',
+            evidence_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT,
+            applied_at DATETIME,
+            applied_by_id INTEGER,
+            dismissed_at DATETIME,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_developer_profile_analyses_user
+            ON developer_profile_analyses(user_id, id);",
+    )
+}
+
 fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS ai_feedback_events (
@@ -761,6 +787,52 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn profile_analysis_upgrade_is_repeatable_and_cascades() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role)
+             VALUES ('analyzed', 'x', 'Analyzed', 'user')",
+            [],
+        )
+        .unwrap();
+        let user_id = conn.last_insert_rowid();
+        conn.execute_batch("DROP TABLE developer_profile_analyses; PRAGMA user_version = 12")
+            .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        assert!(has_table(&conn, "developer_profile_analyses").unwrap());
+        conn.execute(
+            "INSERT INTO developer_profile_analyses (user_id, github_login, skills_json, notes)
+             VALUES (?1, 'tester', '[\"Rust\"]', 'summary')",
+            [user_id],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM developer_profile_analyses WHERE user_id=?1",
+                [user_id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute("DELETE FROM users WHERE id=?1", [user_id])
+            .unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM developer_profile_analyses",
+                [],
+                |row| { row.get::<_, i64>(0) }
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
