@@ -57,10 +57,17 @@
                 <div class="space-y-2">
                     {% for member in team.members %}
                     <div class="flex items-center justify-between gap-2 text-sm">
-                        <div>
-                            <span class="font-medium">{{ member.display_name }}</span>
-                            <span class="text-xs text-slate-500 ml-1">({{ member.username }})</span>
-                            {% if member.role == "lead" %}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs">负责人</span>{% endif %}
+                        <div class="flex items-center gap-2 min-w-0">
+                            {% if let Some(avatar) = member.avatar_url %}
+                            <img src="{{ avatar }}" alt="{{ member.display_name }}" class="w-7 h-7 rounded-full object-cover shrink-0">
+                            {% else %}
+                            <div class="w-7 h-7 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold shrink-0">{{ member.display_name.chars().next().unwrap_or('?') }}</div>
+                            {% endif %}
+                            <div class="min-w-0">
+                                <span class="font-medium">{{ member.display_name }}</span>
+                                <span class="text-xs text-slate-500 ml-1">({{ member.username }})</span>
+                                {% if member.role == "lead" %}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs">负责人</span>{% endif %}
+                            </div>
                         </div>
                         {% if let Some(user) = current_user %}{% if user.role == "admin" %}
                         <form action="/teams/{{ team.id }}/members/{{ member.user_id }}/remove" method="post" class="inline">

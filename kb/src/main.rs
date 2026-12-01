@@ -4218,6 +4218,7 @@ struct TeamMemberView {
     username: String,
     display_name: String,
     role: String,
+    avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -4282,18 +4283,20 @@ async fn teams_page(
     for mut team in teams {
         let mut member_stmt = db
             .prepare(
-                "SELECT u.id, u.username, u.display_name, m.role
+                "SELECT u.id, u.username, u.display_name, m.role, u.avatar_url
                  FROM team_members m JOIN users u ON u.id = m.user_id
                  WHERE m.team_id = ? ORDER BY m.role DESC, u.display_name",
             )
             .unwrap();
         team.members = member_stmt
             .query_map([team.id], |row| {
+                let avatar_url: Option<String> = row.get(4)?;
                 Ok(TeamMemberView {
                     user_id: row.get(0)?,
                     username: row.get(1)?,
                     display_name: row.get(2)?,
                     role: row.get(3)?,
+                    avatar_url: avatar_url.filter(|value| !value.trim().is_empty()),
                 })
             })
             .unwrap()
