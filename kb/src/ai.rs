@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const DEFAULT_AI_TIMEOUT_SECONDS: u64 = 30;
+pub const DEFAULT_AI_TIMEOUT_SECONDS: u64 = 60;
 pub const DEFAULT_CLASSIFICATION_PROMPT: &str = "根据任务的标题、描述、当前状态和日期判断它应处的状态与优先级。只依据任务内容，不要猜测未提供的信息。";
 
 const MAX_AI_RESPONSE_BYTES: usize = 1_000_000;
@@ -169,27 +169,55 @@ impl AiConfig {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "无法创建 AI 请求客户端".to_string())?;
-        let mut request = client
-            .post(&self.api_url)
-            .header("Authorization", format!("Bearer {}", self.api_key));
-        if self.protocol == AiProtocol::Anthropic {
-            request = request.header("anthropic-version", "2023-06-01");
+        let payload = request_payload(self.protocol, &self.model, system, user, max_tokens);
+
+        // Gateways occasionally stall past the configured timeout; one retry
+        // turns those transient failures into a slightly slower success.
+        let mut last_error = None;
+        for attempt in 0..2 {
+            let mut request = client
+                .post(&self.api_url)
+                .header("Authorization", format!("Bearer {}", self.api_key));
+            if self.protocol == AiProtocol::Anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            match request.json(&payload).send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        return Err(format!("AI 服务返回 HTTP {}", status.as_u16()));
+                    }
+                    return self.extract_content(response).await;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "AI request attempt {} ({}s timeout) failed: {}",
+                        attempt + 1,
+                        self.timeout_seconds,
+                        error
+                    );
+                    last_error = Some(error);
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
         }
-        let response = request
-            .json(&request_payload(
-                self.protocol,
-                &self.model,
-                system,
-                user,
-                max_tokens,
-            ))
-            .send()
-            .await
-            .map_err(|_| "AI 服务请求失败，请检查接口地址、网络或超时设置".to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("AI 服务返回 HTTP {}", status.as_u16()));
-        }
+        let error = last_error.expect("at least one send attempt");
+        let reason = if error.is_timeout() {
+            format!(
+                "AI 服务响应超时（{} 秒），重试后仍失败，请稍后再试或调大超时设置",
+                self.timeout_seconds
+            )
+        } else if error.is_connect() {
+            "无法连接 AI 服务，请检查接口地址和网络".to_string()
+        } else {
+            "AI 服务请求失败，请检查接口地址、网络或超时设置".to_string()
+        };
+        Err(reason)
+    }
+
+    async fn extract_content(&self, response: reqwest::Response) -> Result<String, String> {
         let body = read_response_text(response).await?;
         match self.protocol {
             AiProtocol::OpenAi => {
@@ -386,8 +414,98 @@ pub fn parse_task_classification(content: &str) -> Result<TaskClassification, St
 mod tests {
     use super::{
         anthropic_response_content, parse_task_classification, parse_timeout_seconds,
-        request_payload, response_content, validate_api_url, AiProtocol, TaskPriority, TaskStatus,
+        request_payload, response_content, validate_api_url, AiConfig, AiProtocol, TaskPriority,
+        TaskStatus,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn mock_profile(api_url: String, timeout_seconds: u64) -> AiConfig {
+        AiConfig::from_profile(
+            AiProtocol::OpenAi,
+            api_url,
+            "test-key".to_string(),
+            "test-model".to_string(),
+            timeout_seconds,
+            "test prompt".to_string(),
+        )
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&buffer);
+            if let Some(index) = text.find("\r\n\r\n") {
+                let body_length = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= index + 4 + body_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    #[tokio::test]
+    async fn complete_retries_once_when_the_connection_is_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut first).await;
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut second).await;
+            let body = r#"{"choices":[{"message":{"content":"retried"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = second.write_all(response.as_bytes()).await;
+            let _ = second.shutdown().await;
+        });
+
+        let config = mock_profile(format!("http://{}/v1/chat/completions", address), 5);
+        let content = config.complete(Some("rules"), "task", 64).await.unwrap();
+        assert_eq!(content, "retried");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn complete_reports_connection_errors_after_both_attempts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let config = mock_profile(format!("http://{}/v1/chat/completions", address), 5);
+        let error = config.complete(None, "task", 64).await.unwrap_err();
+        assert!(
+            error.contains("无法连接 AI 服务"),
+            "unexpected error: {}",
+            error
+        );
+    }
 
     #[test]
     fn protocol_selection_preserves_openai_compatibility() {
