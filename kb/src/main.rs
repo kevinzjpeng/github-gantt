@@ -3721,8 +3721,9 @@ async fn intelligence_page(
     Query(query): Query<TaskListQuery>,
     State(state): State<AppState>,
 ) -> Response {
-    let Some(user) = get_current_user(&jar, &state) else {
-        return Redirect::to("/login").into_response();
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     let is_admin = user_is_admin(&user);
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -3786,8 +3787,9 @@ async fn intelligence_run(
     State(state): State<AppState>,
     Form(form): Form<IntelligenceRunForm>,
 ) -> Response {
-    let Some(user) = get_current_user(&jar, &state) else {
-        return Redirect::to("/login").into_response();
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     let is_admin = user_is_admin(&user);
     {
@@ -3848,8 +3850,9 @@ async fn intelligence_review(
     Path(analysis_id): Path<i64>,
     Form(form): Form<ReviewForm>,
 ) -> Response {
-    let Some(user) = get_current_user(&jar, &state) else {
-        return Redirect::to("/login").into_response();
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {
@@ -3880,8 +3883,9 @@ async fn calibration_page(
     Query(query): Query<TaskListQuery>,
     State(state): State<AppState>,
 ) -> Response {
-    let Some(user) = get_current_user(&jar, &state) else {
-        return Redirect::to("/login").into_response();
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     let is_admin = user_is_admin(&user);
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -4014,8 +4018,9 @@ async fn assignment_decision(
     Path(analysis_id): Path<i64>,
     Form(form): Form<AssignmentDecisionForm>,
 ) -> Response {
-    let Some(user) = get_current_user(&jar, &state) else {
-        return Redirect::to("/login").into_response();
+    let user = match admin_only(&jar, &state) {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     if !verify_csrf(&db, &jar, &form.csrf_token) {

@@ -15,7 +15,7 @@
         <nav class="flex gap-1 text-sm">
             <a href="/tasks" class="px-3 py-1.5 rounded hover:bg-slate-100">任务</a>
             <a href="/projects" class="px-3 py-1.5 rounded hover:bg-slate-100">项目</a>
-            <a href="/tasks/intelligence" class="px-3 py-1.5 rounded hover:bg-slate-100">智能分诊</a>
+            {% if let Some(user) = current_user %}{% if user.role == "admin" %}<a href="/tasks/intelligence" class="px-3 py-1.5 rounded hover:bg-slate-100">智能分诊</a>{% endif %}{% endif %}
             <a href="/teams" class="px-3 py-1.5 rounded bg-indigo-600 text-white">团队</a>
         </nav>
         {% if let Some(user) = current_user %}<span class="ml-auto text-sm text-slate-600">{{ user.display_name }}</span>{% endif %}
