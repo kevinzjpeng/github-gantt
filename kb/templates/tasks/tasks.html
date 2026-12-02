@@ -25,7 +25,12 @@
 
             <div class="p-4 md:p-6 space-y-6">
                 {% if let Some(message) = error %}<div class="bg-red-50 text-red-700 border border-red-200 rounded-md px-4 py-3">{{ message }}</div>{% endif %}
-                <div class="bg-white rounded-lg shadow p-4 md:p-6">
+                <div class="bg-white rounded-lg shadow">
+                    <button type="button" onclick="document.getElementById('filter-form').classList.toggle('hidden')" class="w-full px-4 py-3 flex items-center justify-between text-sm font-medium text-gray-700 hover:bg-gray-50">
+                        <span>筛选条件</span>
+                        <svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                    </button>
+                    <div id="filter-form" class="hidden border-t px-4 py-4">
                     <form method="get" action="/tasks" class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-3">
                         <input type="hidden" name="filter_applied" value="1">
                         <label class="text-sm"><span class="block text-gray-700 mb-1">项目</span><select name="project_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for project in projects %}<option value="{{ project.id }}"{% if project_filter == project.id.to_string() %} selected{% endif %}>{{ project.name }}</option>{% endfor %}</select></label>
@@ -37,7 +42,21 @@
                         <div class="text-sm"><span class="block text-gray-700 mb-1">范围</span><div class="flex flex-wrap gap-x-4 gap-y-1"><label class="inline-flex items-center gap-2"><input type="checkbox" name="overdue" value="1"{% if filters.overdue %} checked{% endif %}><span>仅逾期</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unfinished" value="1"{% if filters.unfinished %} checked{% endif %}><span>仅未完成</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unassigned" value="1"{% if filters.unassigned %} checked{% endif %}><span>仅未分配</span></label></div></div>
                         <div class="md:col-span-3 lg:col-span-7 flex gap-2"><button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md">筛选</button><a href="/tasks" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-md">重置</a></div>
                     </form>
+                    </div>
                 </div>
+                <script>
+                (function() {
+                    var params = new URLSearchParams(location.search);
+                    var hasFilters = params.get('filter_applied') === '1' ||
+                                     params.get('status') || params.get('priority') ||
+                                     params.get('q') || params.get('source') ||
+                                     params.get('project_id') || params.get('assignee_id') ||
+                                     params.get('overdue') || params.get('unassigned');
+                    if (hasFilters) {
+                        document.getElementById('filter-form').classList.remove('hidden');
+                    }
+                })();
+                </script>
                 {% if filters.source == "github" %}
                 <div class="bg-white rounded-lg shadow p-4 md:p-6">
                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
