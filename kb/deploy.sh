@@ -2,19 +2,21 @@
 # Knowledge Base deployment.
 #
 # Run it from either side of the wire:
-#   ./deploy.sh              from the dev machine: rsync code over, then deploy on the host
+#   ./deploy.sh              from the dev machine: push main to GitHub, pull on the host, then deploy there
 #   ./deploy.sh --on-host    on the host only (the dev-machine pass calls this automatically)
 #
-# Two facts drive this script. The host has no git checkout, so code arrives by
-# rsync from the dev machine. The service is a systemd *user* unit on
-# KB_SERVICE_PORT, and its Feishu credentials live in ~/.config/kb/kb.env so no
-# secret is ever written into this repository.
+# Two facts drive this script. Code reaches the host only through GitHub: the
+# host is a git checkout (the monorepo clone, with $PROJECT_DIR a symlink to its
+# kb/ subdir), and nothing is rsynced any more. The service is a systemd *user*
+# unit on KB_SERVICE_PORT, and its Feishu credentials live in ~/.config/kb/kb.env
+# so no secret is ever written into this repository.
 
 set -euo pipefail
 
 DEPLOY_SSH_HOST="${DEPLOY_SSH_HOST:-bbot@xian}"
 DEPLOY_SSH_PORT="${DEPLOY_SSH_PORT:-46504}"
 PROJECT_DIR="${PROJECT_DIR:-/home/bbot/projects/kb}"
+HOST_REPO_DIR="${HOST_REPO_DIR:-/home/bbot/projects/management}"
 SERVICE_NAME="kb"
 BACKUP_TIMER="kb-backup.timer"
 KB_SERVICE_PORT="${KB_SERVICE_PORT:-46000}"
@@ -39,21 +41,14 @@ require_credential() {
 }
 
 sync_to_host() {
-    [ -d "$SCRIPT_DIR/src" ] || die "no src/ next to this script"
-    log "syncing code to $DEPLOY_SSH_HOST:$PROJECT_DIR"
-    # src/ and templates/ mirror the repository, so deleted pages must disappear
-    # from the host too; Askama still compiles the paths the binary uses.
-    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
-        "$SCRIPT_DIR/src/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/src/"
-    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
-        "$SCRIPT_DIR/templates/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/templates/"
-    rsync -a --checksum --delete --itemize-changes -e "ssh ${SSH[*]}" \
-        "$SCRIPT_DIR/static/assets/" "$DEPLOY_SSH_HOST:$PROJECT_DIR/static/assets/"
-    rsync -a --checksum --itemize-changes -e "ssh ${SSH[*]}" \
-        "$SCRIPT_DIR/Cargo.toml" "$SCRIPT_DIR/Cargo.lock" \
-        "$SCRIPT_DIR/deploy.sh" "$SCRIPT_DIR/backup.sh" \
-        "$SCRIPT_DIR/kb-backup.service" "$SCRIPT_DIR/kb-backup.timer" \
-        "$DEPLOY_SSH_HOST:$PROJECT_DIR/"
+    git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+        || die "$SCRIPT_DIR is not inside a git checkout; code reaches the host only via GitHub"
+    [ -z "$(git -C "$SCRIPT_DIR" status --porcelain)" ] \
+        || die "uncommitted changes in the repo; commit before deploying"
+    log "pushing main to GitHub"
+    git -C "$SCRIPT_DIR" push origin main
+    log "pulling on $DEPLOY_SSH_HOST:$HOST_REPO_DIR"
+    ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "git -C $HOST_REPO_DIR pull --ff-only"
     log "handing over to the host"
     ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "bash $PROJECT_DIR/deploy.sh --on-host"
 }
