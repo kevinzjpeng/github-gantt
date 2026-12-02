@@ -259,8 +259,28 @@
                         html = html.replace(/(<li[^>]*>.*<\/li>\n?)+/g, '<ul class="my-2">$&</ul>');
                         // Ordered lists
                         html = html.replace(/^\d+\. (.+)$/gm, '<li class="ml-4 list-decimal">$1</li>');
+                        // Tables
+                        html = html.replace(/((?:^\|.+\|\s*\n)+)/gm, (match) => {
+                            const rows = match.trim().split('\n');
+                            if (rows.length < 2) return match;
+                            const parseRow = (row) => row.split('|').slice(1, -1).map(c => c.trim());
+                            const headers = parseRow(rows[0]);
+                            const isSeparator = /^\|[\s\-:|]+\|$/.test(rows[1]);
+                            const dataStart = isSeparator ? 2 : 1;
+                            let table = '<table class="border-collapse my-3 text-sm w-full"><thead><tr>';
+                            headers.forEach(h => { table += `<th class="border border-gray-300 bg-gray-50 px-3 py-2 text-left font-semibold">${h}</th>`; });
+                            table += '</tr></thead><tbody>';
+                            for (let i = dataStart; i < rows.length; i++) {
+                                const cells = parseRow(rows[i]);
+                                table += '<tr>';
+                                cells.forEach(c => { table += `<td class="border border-gray-300 px-3 py-2">${c}</td>`; });
+                                table += '</tr>';
+                            }
+                            table += '</tbody></table>';
+                            return table;
+                        });
                         // Paragraphs (lines not already wrapped)
-                        html = html.replace(/^(?!<[huplo]|<li|<pre|<code)(.+)$/gm, '<p class="my-1">$1</p>');
+                        html = html.replace(/^(?!<[huplo]|<li|<pre|<code|<table)(.+)$/gm, '<p class="my-1">$1</p>');
                         // Clean up empty paragraphs
                         html = html.replace(/<p class="my-1"><\/p>/g, '');
                         return html;
@@ -377,7 +397,26 @@
                         html = html.replace(/^- (.+)$/gm, '<li class="ml-4 list-disc">$1</li>');
                         html = html.replace(/(<li[^>]*>.*<\/li>\n?)+/g, '<ul class="my-2">$&</ul>');
                         html = html.replace(/^\d+\. (.+)$/gm, '<li class="ml-4 list-decimal">$1</li>');
-                        html = html.replace(/^(?!<[huplo]|<li|<pre|<code)(.+)$/gm, '<p class="my-1">$1</p>');
+                        html = html.replace(/((?:^\|.+\|\s*\n)+)/gm, function(match) {
+                            var rows = match.trim().split('\n');
+                            if (rows.length < 2) return match;
+                            var parseRow = function(row) { return row.split('|').slice(1, -1).map(function(c) { return c.trim(); }); };
+                            var headers = parseRow(rows[0]);
+                            var isSep = /^\|[\s\-:|]+\|$/.test(rows[1]);
+                            var dataStart = isSep ? 2 : 1;
+                            var table = '<table class="border-collapse my-3 text-sm w-full"><thead><tr>';
+                            headers.forEach(function(h) { table += '<th class="border border-gray-300 bg-gray-50 px-3 py-2 text-left font-semibold">' + h + '</th>'; });
+                            table += '</tr></thead><tbody>';
+                            for (var i = dataStart; i < rows.length; i++) {
+                                var cells = parseRow(rows[i]);
+                                table += '<tr>';
+                                cells.forEach(function(c) { table += '<td class="border border-gray-300 px-3 py-2">' + c + '</td>'; });
+                                table += '</tr>';
+                            }
+                            table += '</tbody></table>';
+                            return table;
+                        });
+                        html = html.replace(/^(?!<[huplo]|<li|<pre|<code|<table)(.+)$/gm, '<p class="my-1">$1</p>');
                         html = html.replace(/<p class="my-1"><\/p>/g, '');
                         return html;
                     }
