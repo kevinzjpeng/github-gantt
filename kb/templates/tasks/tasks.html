@@ -27,7 +27,7 @@
                 {% if let Some(message) = error %}<div class="bg-red-50 text-red-700 border border-red-200 rounded-md px-4 py-3">{{ message }}</div>{% endif %}
                 <div class="bg-white rounded-lg shadow">
                     <button type="button" onclick="document.getElementById('filter-form').classList.toggle('hidden')" class="w-full px-4 py-3 flex items-center justify-between text-sm font-medium text-gray-700 hover:bg-gray-50">
-                        <span>筛选条件</span>
+                        <span class="flex items-center gap-2"><span>筛选条件</span><span id="filter-summary" class="text-xs text-gray-500"></span></span>
                         <svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
                     </button>
                     <div id="filter-form" class="hidden border-t px-4 py-4">
@@ -54,6 +54,31 @@
                                      params.get('overdue') || params.get('unassigned');
                     if (hasFilters) {
                         document.getElementById('filter-form').classList.remove('hidden');
+                    }
+
+                    // Build filter summary
+                    var labels = {
+                        'status': {'todo': '待办', 'in_progress': '进行中', 'in_review': '待验收', 'done': '已完成', 'cancelled': '已取消'},
+                        'priority': {'low': '低', 'medium': '中', 'high': '高', 'urgent': '紧急'},
+                        'source': {'github': 'GitHub'}
+                    };
+                    var summary = [];
+                    ['overdue', 'unfinished', 'unassigned'].forEach(function(key) {
+                        if (params.get(key) === '1') {
+                            summary.push({'overdue': '仅逾期', 'unfinished': '仅未完成', 'unassigned': '仅未分配'}[key]);
+                        }
+                    });
+                    ['status', 'priority', 'source'].forEach(function(key) {
+                        var val = params.get(key);
+                        if (val && labels[key][val]) {
+                            summary.push(labels[key][val]);
+                        }
+                    });
+                    if (params.get('q')) {
+                        summary.push('关键词: ' + params.get('q'));
+                    }
+                    if (summary.length > 0) {
+                        document.getElementById('filter-summary').textContent = '(' + summary.join(', ') + ')';
                     }
                 })();
                 </script>
