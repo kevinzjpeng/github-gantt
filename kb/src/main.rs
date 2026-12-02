@@ -5953,6 +5953,7 @@ struct TaskDetailTemplate {
     ai_classification_configured: bool,
     ai_guidance: String,
     ai_outputs: Vec<investigation::OutputRow>,
+    guidance_edits: Vec<investigation::GuidanceEditRow>,
     issue_analysis: Option<issue_intelligence::TaskAnalysisView>,
     notice: Option<String>,
     error: Option<String>,
@@ -6350,6 +6351,8 @@ async fn task_detail_page(
             ai_classification_configured: ai::AiConfig::is_configured(&db),
             ai_guidance: investigation::get_guidance(&db, task_id).unwrap_or_default(),
             ai_outputs: investigation::latest_outputs(&db, task_id, 10).unwrap_or_default(),
+            guidance_edits: investigation::latest_guidance_edits(&db, task_id, 10)
+                .unwrap_or_default(),
             issue_analysis: issue_intelligence::latest_for_task(
                 &db,
                 task_id,
@@ -6651,7 +6654,7 @@ async fn task_ai_guidance(
     if !access.can(tasks::ProjectAction::EditTask) {
         return redirect_to_error(&path, "permission");
     }
-    match investigation::save_guidance(&db, task_id, form.guidance.as_deref().unwrap_or("")) {
+    match investigation::save_guidance(&db, task_id, Some(user.id), form.guidance.as_deref().unwrap_or("")) {
         Ok(_) => redirect_to_notice(&path, "引导说明已保存，AI 动作会重点参考这段内容"),
         Err(_) => redirect_to_error(&path, "invalid"),
     }

@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 14;
+const CURRENT_SCHEMA_VERSION: i64 = 15;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -55,6 +55,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
             })?,
             13 => ensure_task_ai_investigation_schema(&transaction)
                 .map_err(|error| format!("Task AI investigation migration failed: {}", error))?,
+            14 => ensure_task_guidance_edits_schema(&transaction)
+                .map_err(|error| format!("Task guidance history migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -686,6 +688,20 @@ fn ensure_task_ai_investigation_schema(conn: &Connection) -> rusqlite::Result<()
     )
 }
 
+fn ensure_task_guidance_edits_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_guidance_edits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            content TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_guidance_edits_task
+            ON task_guidance_edits(task_id, id);",
+    )
+}
+
 fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS ai_feedback_events (
@@ -806,6 +822,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "outputs must cascade with their task");
+    }
+
+    #[test]
+    fn task_guidance_history_upgrade_creates_edit_log() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('ai')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'history me')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch(
+            "DROP TABLE task_guidance_edits;
+             PRAGMA user_version = 14",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO task_guidance_edits (task_id, user_id, content) VALUES (?1, NULL, 'first draft')",
+            [task_id],
+        )
+        .unwrap();
+        let edit_id = conn.last_insert_rowid();
+        conn.execute("DELETE FROM tasks WHERE id=?1", [task_id]).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_guidance_edits WHERE id=?1",
+                [edit_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "guidance edits must cascade with their task");
     }
 
     #[test]

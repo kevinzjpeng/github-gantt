@@ -298,6 +298,17 @@ def main():
         guidance = conn.execute("SELECT ai_guidance FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
         check("guidance saved", status in (302, 303) and "reconnect" in guidance, f"status={status} value={guidance!r}")
 
+        status, body = request(owner, "POST", f"{KB}/tasks/{task_id}/guidance", {
+            "csrf_token": page_csrf, "guidance": "第二轮引导：补充串口日志片段"})
+        status, body = request(owner, "GET", f"{KB}/tasks/{task_id}", form=False)
+        history_count = body.count("引导说明历史")
+        check("guidance history section renders",
+              status == 200 and history_count == 1 and "第二轮引导：补充串口日志片段" in body,
+              f"status={status} history_count={history_count}")
+        check("guidance history keeps previous version",
+              "重点排查 session reconnect 逻辑" in body,
+              "previous guidance missing from history")
+
         status, body = request(owner, "POST", f"{KB}/tasks/{task_id}/ai-reply", {"csrf_token": page_csrf})
         reply = json.loads(body) if status == 200 else {}
         check("reply endpoint returns JSON reply", status == 200 and "reconnect" in reply.get("reply", ""), f"status={status} body={body[:120]}")
@@ -335,7 +346,7 @@ def main():
         check("file endpoint hit", HandlerGH.hits.get("/repos/octo/demo/contents/src/app.py", 0) >= 1,
               f"hits={HandlerGH.hits}")
         inv_users = [u for k, u in HandlerAI.calls if k == "investigation"]
-        check("guidance fed to investigation AI", any("重点排查 session reconnect" in u for u in inv_users))
+        check("guidance fed to investigation AI", any("第二轮引导：补充串口日志片段" in u for u in inv_users))
         check("observations fed to investigation AI", any("read_file" in u or "app.py" in u for u in inv_users))
 
         status, body = request(owner, "POST", f"{KB}/tasks/{task_id}/ai-investigate",

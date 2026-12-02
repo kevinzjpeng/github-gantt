@@ -44,7 +44,12 @@ pub fn get_guidance(conn: &Connection, task_id: i64) -> Result<String, String> {
     .map_err(|error| format!("读取任务失败: {}", error))
 }
 
-pub fn save_guidance(conn: &Connection, task_id: i64, guidance: &str) -> Result<(), String> {
+pub fn save_guidance(
+    conn: &Connection,
+    task_id: i64,
+    user_id: Option<i64>,
+    guidance: &str,
+) -> Result<(), String> {
     let trimmed: String = guidance.trim().chars().take(MAX_GUIDANCE_CHARS).collect();
     let affected = conn
         .execute("UPDATE tasks SET ai_guidance = ?1 WHERE id = ?2", params![trimmed, task_id])
@@ -52,7 +57,57 @@ pub fn save_guidance(conn: &Connection, task_id: i64, guidance: &str) -> Result<
     if affected == 0 {
         return Err("任务不存在".to_string());
     }
+    if !trimmed.is_empty() {
+        conn.execute(
+            "INSERT INTO task_guidance_edits (task_id, user_id, content) VALUES (?1, ?2, ?3)",
+            params![task_id, user_id, trimmed],
+        )
+        .map_err(|error| format!("保存失败: {}", error))?;
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct GuidanceEditRow {
+    pub id: i64,
+    pub preview: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+/// Recent guidance edits for a task, newest first, so reviewers can see what
+/// was written before without overwriting it.
+pub fn latest_guidance_edits(
+    conn: &Connection,
+    task_id: i64,
+    limit: usize,
+) -> Result<Vec<GuidanceEditRow>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, content, created_at FROM task_guidance_edits
+             WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .map_err(|error| format!("读取引导历史失败: {}", error))?;
+    let rows = statement
+        .query_map(params![task_id, limit as i64], |row| {
+            let content: String = row.get(1)?;
+            let mut chars = content.chars();
+            let preview: String = chars.by_ref().take(80).collect();
+            let preview = if content.chars().count() > 80 {
+                format!("{}…", preview)
+            } else {
+                preview
+            };
+            Ok(GuidanceEditRow {
+                id: row.get(0)?,
+                preview,
+                content,
+                created_at: row.get(2)?,
+            })
+        })
+        .map_err(|error| format!("读取引导历史失败: {}", error))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("读取引导历史失败: {}", error))
 }
 
 /// The GitHub repo + issue a task is synced from, if any.
