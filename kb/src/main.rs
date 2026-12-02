@@ -6340,7 +6340,7 @@ async fn task_detail_page(
     let all_outputs = investigation::latest_outputs(&db, task_id, 10).unwrap_or_default();
     let latest_investigation = all_outputs
         .iter()
-        .find(|o| o.kind == "investigation" && o.status == "completed")
+        .find(|o| o.kind == "investigation" && o.status == "ok")
         .cloned();
 
     Html(
