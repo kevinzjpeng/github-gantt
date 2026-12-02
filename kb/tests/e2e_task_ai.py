@@ -285,6 +285,14 @@ def main():
         check("task page shows investigate button", "AI 调研代码" in body)
         check("task page shows deep button", "30 步深度调研" in body)
 
+        form_start = body.find('action="/tasks/{id}/guidance"'.format(id=task_id))
+        form_end = body.find("</form>", form_start)
+        guidance_form = body[form_start:form_end] if form_start != -1 else ""
+        textarea_in_form = 'name="guidance"' in guidance_form
+        check("guidance textarea is inside its form",
+              form_start != -1 and textarea_in_form,
+              f"textarea in form={textarea_in_form}")
+
         status, body = request(owner, "POST", f"{KB}/tasks/{task_id}/guidance", {
             "csrf_token": page_csrf, "guidance": "重点排查 session reconnect 逻辑"})
         guidance = conn.execute("SELECT ai_guidance FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
