@@ -46,9 +46,33 @@ sync_to_host() {
     [ -z "$(git -C "$SCRIPT_DIR" status --porcelain)" ] \
         || die "uncommitted changes in the repo; commit before deploying"
     log "pushing main to GitHub"
-    git -C "$SCRIPT_DIR" push origin main
+    local attempt=1 max_attempts=3
+    while [ $attempt -le $max_attempts ]; do
+        if git -C "$SCRIPT_DIR" push origin main; then
+            break
+        fi
+        if [ $attempt -ge $max_attempts ]; then
+            die "git push failed after $max_attempts attempts"
+        fi
+        log "git push failed (attempt $attempt/$max_attempts), retrying in 3s..."
+        sleep 3
+        attempt=$((attempt + 1))
+    done
     log "pulling on $DEPLOY_SSH_HOST:$HOST_REPO_DIR"
-    ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "git -C $HOST_REPO_DIR pull --ff-only"
+    # Ensure HTTP/1.1 is set (HTTP/2 sometimes stalls on GitHub) and retry on transient failures
+    ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "git -C $HOST_REPO_DIR config http.version HTTP/1.1"
+    attempt=1
+    while [ $attempt -le $max_attempts ]; do
+        if ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "git -C $HOST_REPO_DIR pull --ff-only"; then
+            break
+        fi
+        if [ $attempt -ge $max_attempts ]; then
+            die "git pull failed after $max_attempts attempts"
+        fi
+        log "git pull failed (attempt $attempt/$max_attempts), retrying in 3s..."
+        sleep 3
+        attempt=$((attempt + 1))
+    done
     log "handing over to the host"
     ssh "${SSH[@]}" "$DEPLOY_SSH_HOST" "bash $PROJECT_DIR/deploy.sh --on-host"
 }
