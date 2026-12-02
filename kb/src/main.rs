@@ -3516,6 +3516,8 @@ struct IntelligenceSettingsForm {
     dev_ai_apply_mode: String,
     ai_investigation_steps: String,
     ai_deep_investigation_steps: String,
+    investigation_auto_enabled: Option<String>,
+    investigation_auto_schedule_time: Option<String>,
 }
 
 #[derive(Template)]
@@ -3540,6 +3542,8 @@ struct IntelligenceTemplate {
     dev_ai_apply_mode: String,
     ai_investigation_steps: i64,
     ai_deep_investigation_steps: i64,
+    investigation_auto_enabled: bool,
+    investigation_auto_schedule_time: String,
     providers: Vec<issue_intelligence::Provider>,
     csrf_token: String,
     error: Option<String>,
@@ -3885,6 +3889,12 @@ async fn intelligence_page(
     );
     let dev_ai = profile_analysis::load_settings(&db);
     let providers = issue_intelligence::list_providers(&db).unwrap_or_default();
+    let investigation_auto_enabled = get_setting(&db, "investigation_auto_enabled")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    let investigation_auto_schedule_time =
+        get_setting(&db, "investigation_auto_schedule_time")
+            .unwrap_or_else(|| investigation::DEFAULT_AUTO_SCHEDULE_TIME.to_string());
     Html(
         IntelligenceTemplate {
             current_user: Some(user),
@@ -3909,6 +3919,8 @@ async fn intelligence_page(
             dev_ai_apply_mode: dev_ai.apply_mode.as_str().to_string(),
             ai_investigation_steps,
             ai_deep_investigation_steps,
+            investigation_auto_enabled,
+            investigation_auto_schedule_time,
             providers,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
@@ -4065,6 +4077,22 @@ async fn intelligence_settings(
         "ai_deep_investigation_steps",
         &ai_deep_investigation_steps.to_string(),
     );
+    let investigation_auto_enabled = form.investigation_auto_enabled.as_deref() == Some("1");
+    let _ = set_setting(
+        &db,
+        "investigation_auto_enabled",
+        if investigation_auto_enabled { "1" } else { "0" },
+    );
+    let schedule_time = form
+        .investigation_auto_schedule_time
+        .as_deref()
+        .unwrap_or(investigation::DEFAULT_AUTO_SCHEDULE_TIME);
+    let schedule_time = if chrono::NaiveTime::parse_from_str(schedule_time, "%H:%M").is_ok() {
+        schedule_time.to_string()
+    } else {
+        investigation::DEFAULT_AUTO_SCHEDULE_TIME.to_string()
+    };
+    let _ = set_setting(&db, "investigation_auto_schedule_time", &schedule_time);
     let profile_settings =
         match profile_analysis::parse_settings(&profile_analysis::SettingsInput {
             enabled: form.dev_ai_enabled == "1",
@@ -6859,7 +6887,7 @@ async fn task_ai_reply(
     {
         Ok((reply, requests)) => {
             let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let saved = investigation::create_output(&conn, task_id, user.id, "reply", &guidance, 0)
+            let saved = investigation::create_output(&conn, task_id, Some(user.id), "reply", &guidance, 0)
                 .and_then(|output_id| {
                     investigation::finish_output(&conn, output_id, &reply, 0, requests)
                         .map(|_| output_id)
@@ -6950,7 +6978,7 @@ async fn task_ai_investigate(
         match investigation::create_output(
             &conn,
             task_id,
-            user.id,
+            Some(user.id),
             "investigation",
             &guidance,
             steps_total,
@@ -7847,6 +7875,97 @@ async fn triage_auto_loop(state: AppState) {
     }
 }
 
+async fn investigation_auto_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        ticker.tick().await;
+        let (due, config, steps_total) = {
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled = get_setting(&db, "investigation_auto_enabled")
+                .map(|value| value == "1")
+                .unwrap_or(false);
+            let schedule_time = get_setting(&db, "investigation_auto_schedule_time")
+                .unwrap_or_else(|| investigation::DEFAULT_AUTO_SCHEDULE_TIME.to_string());
+            let last_run = get_setting(&db, "investigation_auto_last_run");
+            let due = investigation::auto_due(enabled, &schedule_time, last_run.as_deref());
+            let ai_config = if due { ai::AiConfig::load(&db).ok() } else { None };
+            let steps = investigation::clamp_steps(
+                get_setting(&db, "ai_investigation_steps")
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .unwrap_or(investigation::DEFAULT_INVESTIGATION_STEPS),
+            );
+            (ai_config.is_some(), ai_config, steps)
+        };
+        if due {
+            let run_date = feishu_report::today();
+            let tasks = {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                investigation::pending_tasks(&db).unwrap_or_default()
+            };
+            let total = tasks.len();
+            let mut completed = 0usize;
+            let mut failed = 0usize;
+            for task in tasks {
+                let config = match config.as_ref() {
+                    Some(config) => config.clone(),
+                    None => break,
+                };
+                let output_id = {
+                    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    match investigation::create_output(
+                        &db,
+                        task.task_id,
+                        None,
+                        "investigation",
+                        &task.guidance,
+                        steps_total,
+                    ) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            eprintln!(
+                                "Auto-investigation: failed to create output for task {}: {}",
+                                task.task_id, error
+                            );
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                };
+                eprintln!(
+                    "Auto-investigation: starting task {} ({}#{})",
+                    task.task_id, task.full_name, task.issue_number
+                );
+                investigation::run_investigation(
+                    state.db.clone(),
+                    output_id,
+                    config,
+                    task.credential,
+                    task.full_name,
+                    task.issue_number,
+                    task.issue_url,
+                    task.title,
+                    task.description,
+                    task.guidance,
+                    steps_total,
+                )
+                .await;
+                completed += 1;
+            }
+            {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = set_setting(&db, "investigation_auto_last_run", &run_date);
+            }
+            eprintln!(
+                "Auto-investigation complete: {} tasks processed, {} succeeded, {} failed",
+                total, completed, failed
+            );
+        }
+    }
+}
+
 // Backup management
 #[derive(Debug, Clone)]
 struct BackupFile {
@@ -8223,7 +8342,8 @@ async fn main() {
         }
     }
     tokio::spawn(github_auto_sync_loop(state.clone()));
-    tokio::spawn(triage_auto_loop(state));
+    tokio::spawn(triage_auto_loop(state.clone()));
+    tokio::spawn(investigation_auto_loop(state));
 
     let port = std::env::var("KB_PORT").unwrap_or_else(|_| "8080".to_string());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))

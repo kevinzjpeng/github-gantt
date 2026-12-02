@@ -3,6 +3,7 @@
 
 use crate::ai::AiConfig;
 use crate::github::{self, Credential};
+use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 pub const DEFAULT_INVESTIGATION_STEPS: i64 = 10;
 pub const DEFAULT_DEEP_INVESTIGATION_STEPS: i64 = 30;
 pub const MAX_GUIDANCE_CHARS: usize = 2000;
+pub const DEFAULT_AUTO_SCHEDULE_TIME: &str = "02:00";
 
 const MAX_OBSERVATION_CHARS: usize = 12_000;
 const MAX_TOTAL_OBSERVATION_CHARS: usize = 60_000;
@@ -135,7 +137,7 @@ pub fn task_github_target(
 pub fn create_output(
     conn: &Connection,
     task_id: i64,
-    user_id: i64,
+    user_id: Option<i64>,
     kind: &str,
     guidance: &str,
     steps_total: i64,
@@ -646,6 +648,85 @@ pub async fn generate_reply(
         return Err("AI 返回了空回复".to_string());
     }
     Ok((reply, requests))
+}
+
+pub fn auto_due(enabled: bool, schedule_time: &str, last_run: Option<&str>) -> bool {
+    if !enabled {
+        return false;
+    }
+    let now = chrono::Local::now().naive_local();
+    let parsed = chrono::NaiveTime::parse_from_str(schedule_time, "%H:%M")
+        .unwrap_or_else(|_| chrono::NaiveTime::from_hms_opt(2, 0, 0).unwrap());
+    if now.time() < parsed {
+        return false;
+    }
+    match last_run {
+        None => true,
+        Some(raw) => NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+            .map(|last_run| last_run < now.date())
+            .unwrap_or(true),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTask {
+    pub task_id: i64,
+    pub title: String,
+    pub description: String,
+    pub guidance: String,
+    pub full_name: String,
+    pub issue_number: i64,
+    pub issue_url: String,
+    pub credential: Credential,
+}
+
+/// Unfinished GitHub-linked tasks that have no successful investigation yet
+/// and are not currently running one.
+pub fn pending_tasks(conn: &Connection) -> Result<Vec<PendingTask>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT t.id, t.title, COALESCE(t.description, ''),
+                    COALESCE(t.ai_guidance, ''),
+                    r.full_name, COALESCE(t.github_issue_number, 0),
+                    COALESCE(t.github_issue_url, ''),
+                    c.base_url, c.token
+             FROM tasks t
+             JOIN github_repos r ON r.id = t.github_repo_id
+             JOIN github_connectors c ON c.id = r.connector_id
+             WHERE t.source = 'github'
+               AND t.status NOT IN ('done', 'cancelled')
+               AND COALESCE(t.github_issue_number, 0) > 0
+               AND c.enabled = 1
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_ai_outputs o
+                   WHERE o.task_id = t.id AND o.kind = 'investigation' AND o.status = 'ok'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_ai_outputs o
+                   WHERE o.task_id = t.id AND o.status = 'running'
+               )
+             ORDER BY t.id",
+        )
+        .map_err(|error| format!("查询待调研任务失败: {}", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(PendingTask {
+                task_id: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(2)?,
+                guidance: row.get(3)?,
+                full_name: row.get(4)?,
+                issue_number: row.get(5)?,
+                issue_url: row.get(6)?,
+                credential: Credential {
+                    api_base: row.get(7)?,
+                    token: row.get(8)?,
+                },
+            })
+        })
+        .map_err(|error| format!("查询待调研任务失败: {}", error))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("查询待调研任务失败: {}", error))
 }
 
 #[cfg(test)]
