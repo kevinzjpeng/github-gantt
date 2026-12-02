@@ -29,6 +29,24 @@
             <section class="lg:col-span-2 space-y-6">
                 <div class="bg-white shadow rounded-lg p-5"><h3 class="font-semibold mb-3">任务信息</h3><div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm"><div><span class="text-gray-500">项目：</span><a class="text-blue-700" href="/projects/{{ task.project_id }}">{{ project_name }}</a></div><div><span class="text-gray-500">负责人：</span>{{ assignee_name }}</div><div><span class="text-gray-500">状态：</span>{{ task.status }}</div><div><span class="text-gray-500">优先级：</span>{{ task.priority }}</div><div><span class="text-gray-500">开始：</span>{% match task.start_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">截止：</span>{% match task.due_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">完成：</span>{% match task.completed_at %}{% when Some(value) %}{{ value }}{% when None %}-{% endmatch %}</div><div><span class="text-gray-500">创建人：</span>{{ task.created_by_name }}</div>{% if let Some(url) = task.github_url %}<div class="md:col-span-2 border-t pt-3"><span class="text-gray-500">GitHub：</span><a class="text-blue-700 hover:underline" href="{{ url }}" target="_blank" rel="noopener">在 GitHub 查看该 issue</a>{% if let Some(stamp) = task.github_synced_at %}<span class="text-xs text-gray-500"> · 最近同步 {{ stamp }}（UTC）</span>{% endif %}<p class="text-xs text-gray-500 mt-1">同步任务的标题、描述、状态、优先级和指派人以 GitHub 为准；所属项目与起止日期由本地掌握。</p></div>{% endif %}</div><div class="mt-4"><h4 class="font-medium mb-2">描述</h4><pre class="whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">{{ task.description }}</pre></div>{% if can_delete_task %}<div class="mt-4 pt-4 border-t flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"><p class="text-xs text-gray-500">删除会连同评论与动态一起移除。注意：只要该仓库仍在观察，来自 GitHub 的这条 issue 下一轮同步会再被导入。</p><form action="/tasks/{{ task.id }}/delete" method="post" onsubmit="return confirm('确定删除该任务？此操作不可撤销。')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-3 py-1.5 bg-red-600 text-white rounded text-sm hover:bg-red-700">删除任务</button></form></div>{% endif %}</div>
                 {% if can_edit_fields %}<div class="bg-white shadow rounded-lg p-5">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <div><h3 class="font-semibold">AI 分析结果</h3><p class="text-xs text-gray-500 mt-1">来自全局研发分诊的最近一次分析，只作审核参考，不会自动修改任务。</p></div>
+                        {% match issue_analysis %}{% when Some(analysis) %}<div class="flex flex-wrap items-center gap-2"><span class="px-2 py-1 rounded bg-slate-100 text-xs">{{ analysis.action_label }}</span><span class="px-2 py-1 rounded bg-indigo-50 text-indigo-700 text-xs">建议优先级 {{ analysis.priority_label }}</span></div>{% when None %}{% endmatch %}
+                    </div>
+                    {% match issue_analysis %}
+                    {% when Some(analysis) %}
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3 text-sm">
+                        <div class="bg-slate-50 rounded p-3"><span class="text-gray-500">建议优先级</span><div class="font-semibold text-indigo-700">{{ analysis.priority_label }}</div><span class="text-xs text-gray-500">当前：{{ task.priority }}</span></div>
+                        <div class="bg-slate-50 rounded p-3"><span class="text-gray-500">分数</span><div class="font-semibold">{{ analysis.score }}</div><span class="text-xs text-gray-500">报告 #{{ analysis.report_id }} · {{ analysis.created_at }}</span></div>
+                        <div class="bg-slate-50 rounded p-3"><span class="text-gray-500">审核状态</span><div class="font-semibold">{% if let Some(decision) = analysis.decision_label %}{{ decision }}{% else %}{{ analysis.state_label }}{% endif %}</div>{% if analysis.stale %}<span class="text-xs text-amber-700">Issue 证据已变化，此建议已过期</span>{% endif %}</div>
+                    </div>
+                    <div class="mt-3"><span class="text-sm text-gray-500">理由</span><p class="whitespace-pre-wrap text-sm mt-1">{{ analysis.reason }}</p></div>
+                    <details class="mt-3"><summary class="cursor-pointer text-xs text-indigo-600">查看证据</summary><pre class="whitespace-pre-wrap text-xs bg-slate-50 p-2 mt-1">{{ analysis.evidence_json }}</pre></details>
+                    {% when None %}
+                    <p class="mt-3 text-sm text-gray-500">暂无分析结果。管理员运行「全局研发分诊」后，这里会显示该任务的建议动作、优先级与理由。</p>
+                    {% endmatch %}
+                </div>
+                <div class="bg-white shadow rounded-lg p-5">
                     <h3 class="font-semibold">AI 引导与调研</h3>
                     <div class="mt-3">
                         <label class="block text-sm mb-1" for="ai-guidance-input">引导说明（给 AI 的人工提示）</label>

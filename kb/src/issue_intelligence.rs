@@ -1084,6 +1084,122 @@ pub fn analyses(
 }
 
 #[derive(Debug, Clone)]
+pub struct TaskAnalysisView {
+    pub report_id: i64,
+    pub action_label: String,
+    pub priority_label: String,
+    pub score: i64,
+    pub reason: String,
+    pub evidence_json: String,
+    pub state_label: String,
+    pub decision_label: Option<String>,
+    pub created_at: String,
+    pub stale: bool,
+}
+
+fn action_label(action: &str) -> &'static str {
+    match action {
+        "fix_now" => "立即修复",
+        "needs_repro" => "需要复现",
+        "needs_info" => "需要更多信息",
+        "duplicate" => "疑似重复",
+        "likely_fixed" => "可能已修复",
+        "close_as_stale" => "长期未动，建议关闭",
+        "backlog" => "进入待办池",
+        "feature_candidate" => "功能需求候选",
+        _ => "其他",
+    }
+}
+
+fn localized_priority(value: &str) -> String {
+    match value {
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "urgent" => "紧急",
+        other => other,
+    }
+    .to_string()
+}
+
+fn state_label(state: &str) -> &'static str {
+    match state {
+        "pending" => "待审核",
+        "reviewed" => "已采纳",
+        "dismissed" => "已忽略",
+        _ => "未知",
+    }
+}
+
+fn decision_label(decision: &str) -> String {
+    match decision {
+        "accepted" => "采纳",
+        "modified" => "调整后采纳",
+        "rejected" => "忽略",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Latest global-analysis result for a single task, decorated with the
+/// reviewer-facing labels and freshness relative to the current task row.
+pub fn latest_for_task(
+    conn: &Connection,
+    task_id: i64,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<Option<TaskAnalysisView>, String> {
+    let row = conn
+        .query_row(
+            "SELECT a.id,a.report_id,a.action,a.suggested_priority,a.score,a.reason,a.evidence_json,a.state,r.created_at
+             FROM ai_issue_analyses a JOIN ai_analysis_reports r ON r.id=a.report_id
+             WHERE a.task_id=?1 ORDER BY a.id DESC LIMIT 1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| "读取任务分析结果失败".to_string())?;
+    let Some((id, report_id, action, priority, score, reason, evidence_json, state, created_at)) =
+        row
+    else {
+        return Ok(None);
+    };
+    let decision: Option<String> = conn
+        .query_row(
+            "SELECT decision FROM ai_feedback_events WHERE source_type='issue' AND source_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "读取任务分析反馈失败".to_string())?;
+    let stale = !analysis_is_current(conn, id, user_id, is_admin).unwrap_or(false);
+    Ok(Some(TaskAnalysisView {
+        report_id,
+        action_label: action_label(&action).to_string(),
+        priority_label: localized_priority(&priority),
+        score,
+        reason,
+        evidence_json,
+        state_label: state_label(&state).to_string(),
+        decision_label: decision.as_deref().map(decision_label),
+        created_at,
+        stale,
+    }))
+}
+
+#[derive(Debug, Clone)]
 pub struct ClusterView {
     pub kind: String,
     pub title: String,

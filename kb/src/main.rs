@@ -5953,6 +5953,7 @@ struct TaskDetailTemplate {
     ai_classification_configured: bool,
     ai_guidance: String,
     ai_outputs: Vec<investigation::OutputRow>,
+    issue_analysis: Option<issue_intelligence::TaskAnalysisView>,
     notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
@@ -6349,6 +6350,13 @@ async fn task_detail_page(
             ai_classification_configured: ai::AiConfig::is_configured(&db),
             ai_guidance: investigation::get_guidance(&db, task_id).unwrap_or_default(),
             ai_outputs: investigation::latest_outputs(&db, task_id, 10).unwrap_or_default(),
+            issue_analysis: issue_intelligence::latest_for_task(
+                &db,
+                task_id,
+                user.id,
+                user_is_admin(&user),
+            )
+            .unwrap_or(None),
             notice: decoded_notice(query.notice.as_deref()),
             error: task_error_message(query.error.as_deref()),
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),

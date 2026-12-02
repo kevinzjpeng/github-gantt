@@ -192,6 +192,11 @@ def main():
                 (project_id, title, repo_id, number, f"https://github.com/octo/demo/issues/{number}"),
             )
             task_ids.append(cursor.lastrowid)
+        cursor.execute(
+            "INSERT INTO tasks (project_id, title, description, status, priority, created_by_name) VALUES (?, 'Plain task', '', 'todo', 'medium', 'e2e')",
+            (project_id,),
+        )
+        plain_task_id = cursor.lastrowid
         conn.execute(
             "INSERT INTO ai_providers (name, protocol, api_url, secret_ref, model, timeout_seconds, enabled, is_default) VALUES ('mock', 'openai', ?, 'E2E_BATCH_AI_KEY', 'mock-model', 20, 1, 1)",
             (f"http://127.0.0.1:{AI_PORT}/v1/chat/completions",),
@@ -250,6 +255,25 @@ def main():
         )
 
         first, second, third = rows
+
+        status, _, body = admin.request("GET", f"{KB}/tasks/{first[1]}")
+        check(
+            "task page shows latest analysis result",
+            status == 200
+            and "AI 分析结果" in body
+            and "立即修复" in body
+            and "mock analysis" in body
+            and "待审核" in body
+            and "建议优先级" in body,
+            f"status={status}",
+        )
+        status, _, body = admin.request("GET", f"{KB}/tasks/{plain_task_id}")
+        check(
+            "task without analysis shows empty state",
+            status == 200 and "暂无分析结果" in body,
+            f"status={status}",
+        )
+
         status, headers, _ = admin.request(
             "POST",
             f"{KB}/tasks/intelligence/batch-review",
@@ -285,6 +309,13 @@ def main():
             (first[0], second[0]),
         ).fetchone()[0]
         check("batch adopt records feedback events", events == 2, f"events={events}")
+
+        status, _, body = admin.request("GET", f"{KB}/tasks/{first[1]}")
+        check(
+            "task page reflects adopted decision",
+            status == 200 and ">采纳<" in body and "待审核" not in body,
+            f"status={status}",
+        )
 
         status, _, body = admin.request("GET", f"{KB}{raw_location}")
         checkbox_count = body.count('class="batch-checkbox"')
