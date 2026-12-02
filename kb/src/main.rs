@@ -21,7 +21,7 @@ use axum::{
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use pulldown_cmark::{html, Parser};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json;
 use std::sync::{Arc, Mutex};
@@ -6660,6 +6660,93 @@ async fn task_ai_guidance(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct TaskAnalysisUpdateForm {
+    csrf_token: String,
+    analysis_id: i64,
+    action: String,
+    suggested_priority: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskAnalysisDeleteForm {
+    csrf_token: String,
+    analysis_id: i64,
+}
+
+async fn task_analysis_update(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskAnalysisUpdateForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let path = format!("/tasks/{}", task_id);
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&path, "csrf");
+    }
+    let analysis_task: i64 = db
+        .query_row(
+            "SELECT task_id FROM ai_issue_analyses WHERE id=?1",
+            [form.analysis_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(0);
+    if analysis_task != task_id {
+        return redirect_to_error(&path, "not_found");
+    }
+    match feedback::update_issue_analysis(
+        &db,
+        form.analysis_id,
+        &form.action,
+        &form.suggested_priority,
+        &form.reason,
+        user.id,
+        user_is_admin(&user),
+    ) {
+        Ok(_) => redirect_to_notice(&path, "建议已修改"),
+        Err(error) => redirect_to_error(&path, &error),
+    }
+}
+
+async fn task_analysis_delete(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<TaskAnalysisDeleteForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let path = format!("/tasks/{}", task_id);
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&path, "csrf");
+    }
+    let analysis_task: i64 = db
+        .query_row(
+            "SELECT task_id FROM ai_issue_analyses WHERE id=?1",
+            [form.analysis_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(0);
+    if analysis_task != task_id {
+        return redirect_to_error(&path, "not_found");
+    }
+    match feedback::delete_issue_analysis(&db, form.analysis_id, user.id, user_is_admin(&user)) {
+        Ok(_) => redirect_to_notice(&path, "建议已删除"),
+        Err(error) => redirect_to_error(&path, &error),
+    }
+}
+
 async fn task_ai_reply(
     jar: CookieJar,
     Path(task_id): Path<i64>,
@@ -8010,6 +8097,8 @@ async fn main() {
         .route("/tasks/:id/ai-reply", post(task_ai_reply))
         .route("/tasks/:id/ai-investigate", post(task_ai_investigate))
         .route("/tasks/:id/ai/status", get(task_ai_status))
+        .route("/tasks/:id/analysis-update", post(task_analysis_update))
+        .route("/tasks/:id/analysis-delete", post(task_analysis_delete))
         .route("/tasks/:id/comment", post(task_comment))
         .route("/tasks/:id/delete", post(task_delete))
         .route("/admin/ai", get(admin_ai_page).post(admin_ai_save))

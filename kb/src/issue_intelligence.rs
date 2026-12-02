@@ -1085,8 +1085,11 @@ pub fn analyses(
 
 #[derive(Debug, Clone)]
 pub struct TaskAnalysisView {
+    pub id: i64,
     pub report_id: i64,
+    pub action: String,
     pub action_label: String,
+    pub priority: String,
     pub priority_label: String,
     pub score: i64,
     pub reason: String,
@@ -1186,8 +1189,11 @@ pub fn latest_for_task(
         .map_err(|_| "读取任务分析反馈失败".to_string())?;
     let stale = !analysis_is_current(conn, id, user_id, is_admin).unwrap_or(false);
     Ok(Some(TaskAnalysisView {
+        id,
         report_id,
+        action: action.clone(),
         action_label: action_label(&action).to_string(),
+        priority: priority.clone(),
         priority_label: localized_priority(&priority),
         score,
         reason,

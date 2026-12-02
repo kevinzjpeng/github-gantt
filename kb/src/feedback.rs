@@ -463,6 +463,149 @@ pub fn decide_issue(
     })
 }
 
+/// Edit an existing issue analysis (action / suggested priority / reason). If
+/// the analysis was already adopted, the task priority and feedback event are
+/// kept in sync with the new suggestion.
+pub fn update_issue_analysis(
+    conn: &Connection,
+    analysis_id: i64,
+    action: &str,
+    suggested_priority: &str,
+    reason: &str,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<(), String> {
+    transaction(conn, |conn| {
+        let row = conn
+            .query_row(
+                "SELECT a.task_id, a.state, a.action, a.suggested_priority, a.reason, t.priority
+                 FROM ai_issue_analyses a JOIN tasks t ON t.id = a.task_id
+                 WHERE a.id = ?1",
+                [analysis_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "读取 Issue 建议失败".to_string())?
+            .ok_or("Issue 建议不存在".to_string())?;
+        let (task_id, state, old_action, old_priority, old_reason, _current_priority) = row;
+        if !visible_task(conn, task_id, user_id, is_admin)? {
+            return Err("无权限修改此 Issue 建议".to_string());
+        }
+        if !editable_task(conn, task_id, user_id, is_admin)? {
+            return Err("无权限修改此任务".to_string());
+        }
+        let action = action.trim();
+        let reason = reason.trim();
+        if action.is_empty() {
+            return Err("动作不能为空".to_string());
+        }
+        let priority = TaskPriority::parse(suggested_priority)?;
+        conn.execute(
+            "UPDATE ai_issue_analyses SET action=?1, suggested_priority=?2, reason=?3 WHERE id=?4",
+            params![action, priority.as_str(), reason, analysis_id],
+        )
+        .map_err(|_| "更新 Issue 建议失败".to_string())?;
+        if state == "reviewed" {
+            conn.execute(
+                "UPDATE tasks SET priority=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+                params![priority.as_str(), task_id],
+            )
+            .map_err(|_| "更新任务优先级失败".to_string())?;
+            conn.execute(
+                "UPDATE ai_feedback_events SET final_priority=?1 WHERE source_type='issue' AND source_id=?2",
+                params![priority.as_str(), analysis_id],
+            )
+            .map_err(|_| "更新反馈记录失败".to_string())?;
+        }
+        let name = actor_name(conn, user_id)?;
+        log_activity(
+            conn,
+            task_id,
+            user_id,
+            &name,
+            "analysis_update",
+            json!({
+                "analysis_id": analysis_id,
+                "old_action": old_action,
+                "old_priority": old_priority,
+                "new_action": action,
+                "new_priority": priority.as_str(),
+                "old_reason": old_reason,
+                "new_reason": reason,
+            }),
+        )?;
+        Ok(())
+    })
+}
+
+/// Remove an issue analysis and its feedback event. The task priority is left
+/// untouched so the user can adjust it manually if needed.
+pub fn delete_issue_analysis(
+    conn: &Connection,
+    analysis_id: i64,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<(), String> {
+    transaction(conn, |conn| {
+        let row = conn
+            .query_row(
+                "SELECT a.task_id, a.action, a.suggested_priority
+                 FROM ai_issue_analyses a WHERE a.id = ?1",
+                [analysis_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "读取 Issue 建议失败".to_string())?
+            .ok_or("Issue 建议不存在".to_string())?;
+        let (task_id, action, priority) = row;
+        if !visible_task(conn, task_id, user_id, is_admin)? {
+            return Err("无权限删除此 Issue 建议".to_string());
+        }
+        if !editable_task(conn, task_id, user_id, is_admin)? {
+            return Err("无权限修改此任务".to_string());
+        }
+        conn.execute(
+            "DELETE FROM ai_feedback_events WHERE source_type='issue' AND source_id=?1",
+            [analysis_id],
+        )
+        .map_err(|_| "删除反馈记录失败".to_string())?;
+        conn.execute(
+            "DELETE FROM ai_issue_analyses WHERE id=?1",
+            [analysis_id],
+        )
+        .map_err(|_| "删除 Issue 建议失败".to_string())?;
+        let name = actor_name(conn, user_id)?;
+        log_activity(
+            conn,
+            task_id,
+            user_id,
+            &name,
+            "analysis_delete",
+            json!({
+                "analysis_id": analysis_id,
+                "action": action,
+                "priority": priority,
+            }),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn decide_assignment(
     conn: &Connection,
     analysis_id: i64,
