@@ -5953,6 +5953,7 @@ struct TaskDetailTemplate {
     ai_classification_configured: bool,
     ai_guidance: String,
     ai_outputs: Vec<investigation::OutputRow>,
+    latest_investigation: Option<investigation::OutputRow>,
     guidance_edits: Vec<investigation::GuidanceEditRow>,
     issue_analysis: Option<issue_intelligence::TaskAnalysisView>,
     notice: Option<String>,
@@ -6351,6 +6352,10 @@ async fn task_detail_page(
             ai_classification_configured: ai::AiConfig::is_configured(&db),
             ai_guidance: investigation::get_guidance(&db, task_id).unwrap_or_default(),
             ai_outputs: investigation::latest_outputs(&db, task_id, 10).unwrap_or_default(),
+            latest_investigation: investigation::latest_outputs(&db, task_id, 10)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|o| o.kind == "investigation" && o.status == "completed"),
             guidance_edits: investigation::latest_guidance_edits(&db, task_id, 10)
                 .unwrap_or_default(),
             issue_analysis: issue_intelligence::latest_for_task(

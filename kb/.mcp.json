@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "kb": {
+      "command": "ssh",
+      "args": [
+        "-p", "46504",
+        "bbot@xian",
+        "cd ~/projects/kb && KB_DB_PATH=kb.db ./target/release/kb-mcp"
+      ]
+    }
+  }
+}
