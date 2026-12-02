@@ -6572,6 +6572,42 @@ async fn task_ai_classify(
     }
 }
 
+async fn task_assignee_suggestion(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "未登录");
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return json_error(StatusCode::NOT_FOUND, "任务不存在或已被删除"),
+    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return json_error(StatusCode::FORBIDDEN, "无权限查看该任务"),
+        };
+    if !access.can(tasks::ProjectAction::View) {
+        return json_error(StatusCode::FORBIDDEN, "无权限查看该任务");
+    }
+
+    let hours_per_task = get_setting(&db, "developer_hours_per_task")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(4);
+
+    match developer_matching::suggest_for_task(&db, task_id, hours_per_task, 3) {
+        Ok(candidates) => Json(serde_json::json!({
+            "candidates": candidates,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
 async fn task_ai_classification_apply(
     jar: CookieJar,
     Path(task_id): Path<i64>,
@@ -8100,6 +8136,7 @@ async fn main() {
         .route("/tasks/:id/status", post(task_status))
         .route("/tasks/:id/quick-update", post(task_quick_update))
         .route("/tasks/:id/classify", post(task_ai_classify))
+        .route("/tasks/:id/assignee-suggestion", get(task_assignee_suggestion))
         .route("/tasks/:id/classification", post(task_ai_classification_apply))
         .route("/tasks/:id/guidance", post(task_ai_guidance))
         .route("/tasks/:id/ai-reply", post(task_ai_reply))

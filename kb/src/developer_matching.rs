@@ -445,6 +445,152 @@ pub fn suggestions_for_report(
         .map_err(|_| "读取派单建议失败".to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskCandidate {
+    pub user_id: i64,
+    pub display_name: String,
+    pub score: f64,
+    pub score_label: String,
+    pub skill_fit: f64,
+    pub availability: f64,
+    pub history_score: f64,
+    pub matched_skills: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
+pub fn suggest_for_task(
+    conn: &Connection,
+    task_id: i64,
+    hours_per_task: i64,
+    limit: usize,
+) -> Result<Vec<TaskCandidate>, String> {
+    let (project_id, title, description, repo_id, assignee_id, repo_name) = conn
+        .query_row(
+            "SELECT t.project_id,t.title,t.description,COALESCE(t.github_repo_id,0),
+                    t.assignee_id,COALESCE(r.full_name,'')
+             FROM tasks t LEFT JOIN github_repos r ON r.id=t.github_repo_id
+             WHERE t.id=?1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .map_err(|_| "读取任务失败".to_string())?;
+
+    let profiles = list_profiles(conn)?
+        .into_iter()
+        .map(|profile| (profile.user_id, profile))
+        .collect::<HashMap<_, _>>();
+
+    let members: Vec<i64> = conn
+        .prepare("SELECT user_id FROM project_members WHERE project_id=?1 ORDER BY user_id")
+        .map_err(|_| "读取项目成员失败".to_string())?
+        .query_map([project_id], |row| row.get::<_, i64>(0))
+        .map_err(|_| "读取项目成员失败".to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "读取项目成员失败".to_string())?;
+
+    let mut history: HashMap<i64, i64> = HashMap::new();
+    if repo_id > 0 {
+        let mut stmt = conn
+            .prepare(
+                "SELECT assignee_id,COUNT(*) FROM tasks
+                 WHERE status='done' AND assignee_id IS NOT NULL AND github_repo_id=?1
+                   AND date(COALESCE(completed_at,updated_at)) >= date('now','-180 days')
+                 GROUP BY assignee_id",
+            )
+            .map_err(|_| "读取历史表现失败".to_string())?;
+        let rows = stmt
+            .query_map([repo_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|_| "读取历史表现失败".to_string())?;
+        for row in rows {
+            let (user_id, count) = row.map_err(|_| "读取历史表现失败".to_string())?;
+            history.insert(user_id, count);
+        }
+    }
+
+    let issue_text = format!("{} {} {}", title, description, repo_name);
+    let mut candidates = Vec::new();
+
+    for user_id in members {
+        if Some(user_id) == assignee_id {
+            continue;
+        }
+        let Some(profile) = profiles.get(&user_id) else {
+            continue;
+        };
+        let (skill, matched_skills) = skill_fit(&profile.skills, &issue_text);
+        let available = availability(
+            profile.open_tasks,
+            profile.weighted_load,
+            profile.weekly_capacity_hours,
+            profile.wip_limit,
+            hours_per_task,
+        );
+        let completed_same_repo = history.get(&user_id).copied().unwrap_or(0);
+        let historical = history_score(completed_same_repo);
+        let score = matching_score(skill, available, historical);
+        let evidence = vec![
+            if matched_skills.is_empty() {
+                if profile.skills.is_empty() {
+                    "未声明技能标签，技能分使用中性值 0.50".to_string()
+                } else {
+                    "Issue 文本未命中已声明技能，技能分 0.10".to_string()
+                }
+            } else {
+                format!("命中技能：{}", matched_skills.join("、"))
+            },
+            format!(
+                "当前未完成 {} 项，加权负载 {}；WIP {}/{}，每周容量 {} 小时",
+                profile.open_tasks,
+                profile.weighted_load,
+                profile.open_tasks,
+                if profile.wip_limit == 0 {
+                    "不限".to_string()
+                } else {
+                    profile.wip_limit.to_string()
+                },
+                if profile.weekly_capacity_hours == 0 {
+                    "不限".to_string()
+                } else {
+                    profile.weekly_capacity_hours.to_string()
+                }
+            ),
+            format!("近 180 天同仓库完成 {} 项", completed_same_repo),
+        ];
+        candidates.push(TaskCandidate {
+            user_id,
+            display_name: profile.display_name.clone(),
+            score,
+            score_label: format!("{:.1}", score),
+            skill_fit: skill,
+            availability: available,
+            history_score: historical,
+            matched_skills,
+            evidence,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+    candidates.truncate(limit.min(3));
+    Ok(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
