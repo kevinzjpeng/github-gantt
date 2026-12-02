@@ -519,6 +519,7 @@ pub struct TaskFilters {
     pub keyword: String,
     pub overdue: bool,
     pub unfinished: bool,
+    pub unassigned: bool,
     pub source: String,
 }
 
@@ -999,6 +1000,7 @@ pub fn list_tasks(
                AND (:keyword = '' OR t.title LIKE :keyword_like OR t.description LIKE :keyword_like)
                AND (:overdue = 0 OR (t.due_date IS NOT NULL AND t.due_date < :today AND t.status NOT IN ('done', 'cancelled')))
                AND (:unfinished = 0 OR t.status NOT IN ('done', 'cancelled'))
+               AND (:unassigned = 0 OR t.assignee_id IS NULL)
                AND (:source != 'github' OR t.github_issue_url IS NOT NULL)
              ORDER BY CASE t.priority
                         WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
@@ -1021,6 +1023,7 @@ pub fn list_tasks(
                 ":keyword_like": keyword_like,
                 ":overdue": filters.overdue as i64,
                 ":unfinished": filters.unfinished as i64,
+                ":unassigned": filters.unassigned as i64,
                 ":source": filters.source,
                 ":today": today
             },

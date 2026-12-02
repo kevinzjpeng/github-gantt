@@ -5788,6 +5788,7 @@ struct TaskListQuery {
     q: Option<String>,
     overdue: Option<String>,
     unfinished: Option<String>,
+    unassigned: Option<String>,
     source: Option<String>,
     filter_applied: Option<String>,
     view: Option<String>,
@@ -6087,6 +6088,7 @@ async fn tasks_page(
         keyword: query.q.unwrap_or_default(),
         overdue: query.overdue.as_deref() == Some("1"),
         unfinished,
+        unassigned: query.unassigned.as_deref() == Some("1"),
         source: query.source.unwrap_or_default(),
     };
 
