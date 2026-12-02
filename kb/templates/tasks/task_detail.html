@@ -28,7 +28,7 @@
             {% if let Some(message) = error %}<div class="lg:col-span-3 bg-red-50 border border-red-200 text-red-700 rounded px-4 py-3">{{ message }}</div>{% endif %}
             <section class="lg:col-span-2 space-y-6">
                 <div class="bg-white shadow rounded-lg p-5"><h3 class="font-semibold mb-3">任务信息</h3><div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm"><div><span class="text-gray-500">项目：</span><a class="text-blue-700" href="/projects/{{ task.project_id }}">{{ project_name }}</a></div><div><span class="text-gray-500">负责人：</span>{{ assignee_name }}</div><div><span class="text-gray-500">状态：</span>{{ task.status }}</div><div><span class="text-gray-500">优先级：</span>{{ task.priority }}</div><div><span class="text-gray-500">开始：</span>{% match task.start_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">截止：</span>{% match task.due_date %}{% when Some(value) %}{{ value }}{% when None %}未设置{% endmatch %}</div><div><span class="text-gray-500">完成：</span>{% match task.completed_at %}{% when Some(value) %}{{ value }}{% when None %}-{% endmatch %}</div><div><span class="text-gray-500">创建人：</span>{{ task.created_by_name }}</div>{% if let Some(url) = task.github_url %}<div class="md:col-span-2 border-t pt-3"><span class="text-gray-500">GitHub：</span><a class="text-blue-700 hover:underline" href="{{ url }}" target="_blank" rel="noopener">在 GitHub 查看该 issue</a>{% if let Some(stamp) = task.github_synced_at %}<span class="text-xs text-gray-500"> · 最近同步 {{ stamp }}（UTC）</span>{% endif %}<p class="text-xs text-gray-500 mt-1">同步任务的标题、描述、状态、优先级和指派人以 GitHub 为准；所属项目与起止日期由本地掌握。</p></div>{% endif %}</div>{% if can_delete_task %}<div class="mt-4 pt-4 border-t flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"><p class="text-xs text-gray-500">删除会连同评论与动态一起移除。注意：只要该仓库仍在观察，来自 GitHub 的这条 issue 下一轮同步会再被导入。</p><form action="/tasks/{{ task.id }}/delete" method="post" onsubmit="return confirm('确定删除该任务？此操作不可撤销。')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="px-3 py-1.5 bg-red-600 text-white rounded text-sm hover:bg-red-700">删除任务</button></form></div>{% endif %}</div>
-                {% if can_edit_fields %}<div id="task-tabs" class="space-y-0"><div class="flex border-b border-slate-200 mb-4 -mt-1" role="tablist"><button type="button" role="tab" onclick="activateTaskTab('description')" data-tab="description" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">描述</button><button type="button" role="tab" onclick="activateTaskTab('analysis')" data-tab="analysis" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 分析结果</button><button type="button" role="tab" onclick="activateTaskTab('result')" data-tab="result" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 调研结果</button><button type="button" role="tab" onclick="activateTaskTab('investigation')" data-tab="investigation" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 引导与调研</button></div>
+                {% if can_edit_fields %}<div id="task-tabs" class="space-y-0"><div class="flex border-b border-slate-200 mb-4 -mt-1" role="tablist"><button type="button" role="tab" onclick="activateTaskTab('description')" data-tab="description" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">描述</button><button type="button" role="tab" onclick="activateTaskTab('analysis')" data-tab="analysis" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 分析结果</button><button type="button" role="tab" onclick="activateTaskTab('reply')" data-tab="reply" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">建议回复</button><button type="button" role="tab" onclick="activateTaskTab('investigation')" data-tab="investigation" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">调研设置与历史</button></div>
                 <div id="tab-description-card" class="bg-white shadow rounded-lg p-5"><h4 class="font-medium mb-2">描述</h4><div id="description-rendered" class="prose prose-sm max-w-none bg-gray-50 rounded p-3 text-sm"></div><script type="text/plain" id="description-raw">{{ task.description }}</script></div>
                 <div id="tab-analysis" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">
                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -76,18 +76,30 @@
                     {% when None %}
                     <p class="mt-3 text-sm text-gray-500">暂无分析结果。管理员运行「全局研发分诊」后，这里会显示该任务的建议动作、优先级与理由。</p>
                     {% endmatch %}
-                </div></div><div id="tab-result" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">
-                    <h3 class="font-semibold">AI 调研结果</h3>
-                    <p class="text-xs text-gray-500 mt-1">最近一次代码调研产出的建议回复和开发人员行动计划。</p>
+                </div></div><div id="tab-reply" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">
+                    <h3 class="font-semibold">建议回复</h3>
+                    <p class="text-xs text-gray-500 mt-1">最近一次 AI 调研生成的回复建议，可直接复制到 GitHub Issue。</p>
                     {% match latest_investigation %}
                     {% when Some(inv) %}
                     <p class="text-xs text-gray-500 mt-2">调研时间：{{ inv.created_at }} · {{ inv.steps_used }}/{{ inv.steps_total }} 步</p>
-                    <div class="mt-3 space-y-4" data-investigation-content='{{ inv.content }}'></div>
+                    {% if latest_reply.is_empty() %}
+                    <p class="mt-3 text-sm text-gray-500">本次调研未生成回复建议。</p>
+                    {% else %}
+                    <div class="mt-3 flex justify-end"><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('reply-text').textContent).then(()=>this.textContent='已复制').catch(()=>{})" class="px-3 py-1.5 border border-gray-300 rounded text-sm hover:bg-gray-50">复制</button></div>
+                    <div id="reply-text" class="mt-2 prose prose-sm max-w-none bg-blue-50 rounded p-4 text-sm text-blue-900"></div>
+                    <script type="text/plain" id="reply-raw">{{ latest_reply }}</script>
+                    {% endif %}
+                    {% if !latest_action_plan.is_empty() %}
+                    <details class="mt-4"><summary class="cursor-pointer text-sm font-medium text-gray-700">开发人员行动计划</summary>
+                    <div id="action-plan-text" class="mt-2 prose prose-sm max-w-none bg-green-50 rounded p-4 text-sm text-green-900"></div>
+                    <script type="text/plain" id="action-plan-raw">{{ latest_action_plan }}</script>
+                    </details>
+                    {% endif %}
                     {% when None %}
-                    <p class="mt-3 text-sm text-gray-500">暂无调研结果。请在「AI 引导与调研」标签页中发起 AI 调研。</p>
+                    <p class="mt-3 text-sm text-gray-500">暂无调研结果。请在「调研设置与历史」标签页中发起 AI 调研。</p>
                     {% endmatch %}
                 </div></div><div id="tab-investigation" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">
-                    <h3 class="font-semibold">AI 引导与调研</h3>
+                    <h3 class="font-semibold">调研设置与历史</h3>
                     <div class="mt-3">
                         <form action="/tasks/{{ task.id }}/guidance" method="post">
                             <label class="block text-sm mb-1" for="ai-guidance-input">引导说明（给 AI 的人工提示）</label>
@@ -436,6 +448,12 @@
                     var analysisRaw = document.getElementById('analysis-reason-raw');
                     var analysisRendered = document.getElementById('analysis-reason-rendered');
                     if (analysisRaw && analysisRendered) { analysisRendered.innerHTML = renderMarkdown(analysisRaw.textContent); }
+                    var replyRaw = document.getElementById('reply-raw');
+                    var replyText = document.getElementById('reply-text');
+                    if (replyRaw && replyText) { replyText.innerHTML = renderMarkdown(replyRaw.textContent); }
+                    var actionPlanRaw = document.getElementById('action-plan-raw');
+                    var actionPlanText = document.getElementById('action-plan-text');
+                    if (actionPlanRaw && actionPlanText) { actionPlanText.innerHTML = renderMarkdown(actionPlanRaw.textContent); }
                     document.querySelectorAll('[data-comment-raw]').forEach(function(el) {
                         var target = el.parentElement.querySelector('[data-comment-rendered]');
                         if (target) { target.innerHTML = renderMarkdown(el.textContent); }
@@ -445,21 +463,21 @@
                     var buttons = tabs.querySelectorAll('.tab-btn');
                     var descCard = document.getElementById('tab-description-card');
                     var analysisPanel = document.getElementById('tab-analysis');
-                    var resultPanel = document.getElementById('tab-result');
+                    var replyPanel = document.getElementById('tab-reply');
                     var investigationPanel = document.getElementById('tab-investigation');
-                    var colors = { description: 'border-slate-800 text-slate-800', analysis: 'border-indigo-600 text-indigo-600', result: 'border-purple-600 text-purple-600', investigation: 'border-teal-600 text-teal-600' };
+                    var colors = { description: 'border-slate-800 text-slate-800', analysis: 'border-indigo-600 text-indigo-600', reply: 'border-purple-600 text-purple-600', investigation: 'border-teal-600 text-teal-600' };
                     window.activateTaskTab = function(name) {
                         buttons.forEach(function(b) { b.classList.remove('border-slate-800','text-slate-800','border-indigo-600','text-indigo-600','border-purple-600','text-purple-600','border-teal-600','text-teal-600'); b.classList.add('border-transparent','text-gray-500'); });
                         var activeBtn = tabs.querySelector('[data-tab="' + name + '"]');
                         if (activeBtn) { var cls = (colors[name] || colors.description).split(' '); activeBtn.classList.remove('border-transparent','text-gray-500'); activeBtn.classList.add(cls[0], cls[1]); }
                         if (descCard) { if (name === 'description') descCard.classList.remove('hidden'); else descCard.classList.add('hidden'); }
                         if (analysisPanel) { if (name === 'analysis') analysisPanel.classList.remove('hidden'); else analysisPanel.classList.add('hidden'); }
-                        if (resultPanel) { if (name === 'result') resultPanel.classList.remove('hidden'); else resultPanel.classList.add('hidden'); }
+                        if (replyPanel) { if (name === 'reply') replyPanel.classList.remove('hidden'); else replyPanel.classList.add('hidden'); }
                         if (investigationPanel) { if (name === 'investigation') investigationPanel.classList.remove('hidden'); else investigationPanel.classList.add('hidden'); }
                         history.replaceState(null, '', '#' + name);
                     };
                     var hash = location.hash.replace('#','');
-                    window.activateTaskTab(['analysis','result','investigation'].indexOf(hash) >= 0 ? hash : 'description');
+                    window.activateTaskTab(['analysis','reply','investigation'].indexOf(hash) >= 0 ? hash : 'description');
                 })();
                 </script></div>
                 {% endif %}

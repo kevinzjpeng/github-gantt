@@ -5954,6 +5954,8 @@ struct TaskDetailTemplate {
     ai_guidance: String,
     ai_outputs: Vec<investigation::OutputRow>,
     latest_investigation: Option<investigation::OutputRow>,
+    latest_reply: String,
+    latest_action_plan: String,
     guidance_edits: Vec<investigation::GuidanceEditRow>,
     issue_analysis: Option<issue_intelligence::TaskAnalysisView>,
     notice: Option<String>,
@@ -6337,6 +6339,26 @@ async fn task_detail_page(
         })
         .unwrap_or_else(|| "未分配".to_string());
 
+    let all_outputs = investigation::latest_outputs(&db, task_id, 10).unwrap_or_default();
+    let latest_investigation = all_outputs
+        .iter()
+        .find(|o| o.kind == "investigation" && o.status == "completed")
+        .cloned();
+
+    let (latest_reply, latest_action_plan) = latest_investigation
+        .as_ref()
+        .map(|inv| {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&inv.content) {
+                (
+                    parsed.get("reply").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    parsed.get("action_plan").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            } else {
+                (String::new(), String::new())
+            }
+        })
+        .unwrap_or_default();
+
     Html(
         TaskDetailTemplate {
             current_user,
@@ -6351,11 +6373,10 @@ async fn task_detail_page(
             can_delete_task: access.can(tasks::ProjectAction::DeleteTask),
             ai_classification_configured: ai::AiConfig::is_configured(&db),
             ai_guidance: investigation::get_guidance(&db, task_id).unwrap_or_default(),
-            ai_outputs: investigation::latest_outputs(&db, task_id, 10).unwrap_or_default(),
-            latest_investigation: investigation::latest_outputs(&db, task_id, 10)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|o| o.kind == "investigation" && o.status == "completed"),
+            ai_outputs: all_outputs,
+            latest_investigation,
+            latest_reply,
+            latest_action_plan,
             guidance_edits: investigation::latest_guidance_edits(&db, task_id, 10)
                 .unwrap_or_default(),
             issue_analysis: issue_intelligence::latest_for_task(
