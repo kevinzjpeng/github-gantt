@@ -108,7 +108,7 @@
                             <button id="ai-deep-investigate-button" type="button" class="px-4 py-2 bg-purple-600 text-white rounded text-sm hover:bg-purple-700 disabled:opacity-50"{% if !ai_classification_configured %} disabled{% endif %}>30 步深度调研</button>
                         </div>
                         {% if !ai_classification_configured %}<p class="mt-2 text-sm text-amber-700">AI 连接尚未配置，请先让管理员在系统设置中完成配置。</p>{% endif %}
-                        <p class="mt-2 text-xs text-gray-500">回复建议会把 Issue 正文、评论与引导说明发给 AI，只生成建议文本，不写回 GitHub。代码调研会让 AI 分步读取仓库文件、Issue 评论与代码搜索结果后输出根因分析报告；调研步数上限由管理员在分诊参数中配置。</p>
+                        <p class="mt-2 text-xs text-gray-500">回复建议会把 Issue 正文、评论与引导说明发给 AI，只生成建议文本，不写回 GitHub。代码调研会让 AI 分步读取仓库文件、Issue 评论与代码搜索结果后产出两份内容：给 Issue 的建议回复和给开发人员的行动计划；调研步数上限由管理员在分诊参数中配置。</p>
                         <p id="ai-action-error" role="alert" class="hidden mt-3 bg-red-50 border border-red-200 text-red-700 rounded px-3 py-2 text-sm"></p>
                         <div id="ai-reply-result" class="hidden mt-4 border-t pt-4">
                             <div class="flex items-center justify-between"><span class="text-sm font-medium">回复建议</span><button id="ai-reply-copy" type="button" class="px-3 py-1.5 border border-gray-300 rounded text-sm hover:bg-gray-50">复制</button></div>
@@ -129,7 +129,7 @@
                                     · {{ output.created_at }}
                                     {% if output.kind == "investigation" %} · {{ output.steps_used }}/{{ output.steps_total }} 步 · GitHub 请求 {{ output.requests_used }}{% endif %}
                                 </summary>
-                                {% if output.status == "running" %}<p class="mt-2 text-sm text-indigo-600">正在运行，完成后会自动刷新本页。</p>{% else if output.status == "error" %}<p class="mt-2 text-sm text-red-600">{{ output.message }}</p>{% else %}<pre class="mt-2 whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">{{ output.content }}</pre>{% endif %}
+                                {% if output.status == "running" %}<p class="mt-2 text-sm text-indigo-600">正在运行，完成后会自动刷新本页。</p>{% else if output.status == "error" %}<p class="mt-2 text-sm text-red-600">{{ output.message }}</p>{% else if output.kind == "investigation" %}<div class="mt-2 space-y-3" data-investigation-content='{{ output.content }}'></div>{% else %}<pre class="mt-2 whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">{{ output.content }}</pre>{% endif %}
                             </details>
                         {% endfor %}
                         {% if ai_outputs.is_empty() %}<p class="text-sm text-gray-500">暂无 AI 输出记录。</p>{% endif %}
@@ -233,6 +233,32 @@
                             }
                         })
                         .catch(() => {});
+
+                    // Render investigation outputs as two sections: reply and action plan.
+                    document.querySelectorAll('[data-investigation-content]').forEach((container) => {
+                        try {
+                            const data = JSON.parse(container.getAttribute('data-investigation-content'));
+                            const reply = (data.reply || '').trim();
+                            const actionPlan = (data.action_plan || '').trim();
+                            if (reply) {
+                                const section = document.createElement('div');
+                                section.className = 'bg-blue-50 rounded p-3';
+                                section.innerHTML = `<h5 class="font-medium text-blue-900 mb-2">建议回复</h5><pre class="whitespace-pre-wrap text-sm text-blue-800">${reply.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`;
+                                container.appendChild(section);
+                            }
+                            if (actionPlan) {
+                                const section = document.createElement('div');
+                                section.className = 'bg-green-50 rounded p-3';
+                                section.innerHTML = `<h5 class="font-medium text-green-900 mb-2">开发人员行动计划</h5><pre class="whitespace-pre-wrap text-sm text-green-800">${actionPlan.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`;
+                                container.appendChild(section);
+                            }
+                            if (!reply && !actionPlan) {
+                                container.innerHTML = '<pre class="whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">（空结果）</pre>';
+                            }
+                        } catch {
+                            container.innerHTML = `<pre class="whitespace-pre-wrap bg-gray-50 rounded p-3 text-sm">${container.getAttribute('data-investigation-content')}</pre>`;
+                        }
+                    });
                 })();
                 </script>
                 <div class="bg-white shadow rounded-lg p-5">

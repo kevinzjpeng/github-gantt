@@ -62,7 +62,7 @@ class HandlerAI(BaseHTTPRequestHandler):
                     )
                 else:
                     content = json.dumps(
-                        {"action": "final", "report": "# 调研报告\n## 问题概述\nmock 根因分析报告"},
+                        {"action": "final", "reply": "mock 建议回复：请检查 reconnect 逻辑", "action_plan": "# 行动计划\n## 问题概述\nmock 根因分析\n## 修复步骤\n1. 修改 src/app.py"},
                         ensure_ascii=False,
                     )
             elif "资深工程师助手" in system:
@@ -374,8 +374,8 @@ def main():
         check("non-member rejected 403", status == 403, f"status={status} body={body[:120]}")
 
         status, body = request(owner, "GET", f"{KB}/tasks/{task_id}", form=False)
-        check("history shows investigation", "代码调研" in body and "根因分析" in body)
-        check("history shows reply", "回复建议" in body)
+        check("history shows investigation", "代码调研" in body and "行动计划" in body)
+        check("history shows reply", "建议回复" in body)
         check("guidance textarea prefilled", "重点排查 session reconnect 逻辑" in body)
         status, _ = request(other, "GET", f"{KB}/tasks/{task_id}/ai/status", form=False)
         check("status endpoint denies non-member", status == 403, f"status={status}")
