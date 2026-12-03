@@ -628,7 +628,7 @@ pub struct TaskView {
     pub can_update: bool,
     pub can_edit: bool,
     pub github_url: Option<String>,
-    pub github_created_date: String,
+    pub live_tooltip: String,
     pub live_days: Option<i64>,
     pub github_assignee_ids: Vec<i64>,
 }
@@ -1212,10 +1212,11 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         &status,
         &today,
     );
-    let github_created_date = github_created_at
-        .as_deref()
-        .map(|value| value.chars().take(10).collect())
-        .unwrap_or_default();
+    let live_tooltip = github_live_tooltip(
+        github_created_at.as_deref(),
+        completed_at.as_deref(),
+        &status,
+    );
 
     Ok(TaskView {
         id: row.get(0)?,
@@ -1236,10 +1237,28 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         can_update: row.get::<_, i64>(9)? != 0,
         can_edit: row.get::<_, i64>(10)? != 0,
         github_url: row.get(11)?,
-        github_created_date,
+        live_tooltip,
         live_days,
         github_assignee_ids: Vec::new(),
     })
+}
+
+fn github_live_tooltip(
+    created_at: Option<&str>,
+    completed_at: Option<&str>,
+    status: &TaskStatus,
+) -> String {
+    let Some(created) = created_at.and_then(|value| value.get(..10)) else {
+        return String::new();
+    };
+    let completed = completed_at.and_then(|value| value.get(..10));
+    match (
+        matches!(status, TaskStatus::Done | TaskStatus::Cancelled),
+        completed,
+    ) {
+        (true, Some(completed)) => format!("Issue 创建于 {}，完成于 {}", created, completed),
+        _ => format!("Issue 创建于 {}", created),
+    }
 }
 
 /// Days a GitHub issue has been alive: creation → today while open, creation →
@@ -1930,6 +1949,15 @@ mod tests {
             Some(0),
             "a clock skew must not yield a negative age"
         );
+        assert_eq!(
+            github_live_tooltip(Some("2026-10-01 00:00:00"), Some("2026-11-20"), &done),
+            "Issue 创建于 2026-10-01，完成于 2026-11-20"
+        );
+        assert_eq!(
+            github_live_tooltip(Some("2026-10-01 00:00:00"), None, &open),
+            "Issue 创建于 2026-10-01"
+        );
+        assert_eq!(github_live_tooltip(None, None, &open), "");
     }
 
     #[test]

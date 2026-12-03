@@ -141,7 +141,7 @@
                                     <button type="submit" class="px-2 py-1 bg-indigo-600 text-white rounded text-xs whitespace-nowrap">保存</button>
                                 </form>
                             </td>
-                            <td class="px-4 py-3 text-sm align-top">{% match task.live_days %}{% when Some(days) %}<span class="text-gray-600" title="Issue 创建于 {{ task.github_created_date }}">{{ days }} 天</span>{% when None %}<span class="text-gray-400">—</span>{% endmatch %}</td>
+                            <td class="px-4 py-3 text-sm align-top">{% match task.live_days %}{% when Some(days) %}<span class="text-gray-600" title="{{ task.live_tooltip }}">{{ days }} 天</span>{% when None %}<span class="text-gray-400">—</span>{% endmatch %}</td>
                             {% else %}
                             <td class="px-4 py-3 text-sm text-gray-700 align-top">{% if let Some(avatar) = task.assignee_avatar_url %}<span class="inline-flex items-center gap-2"><img src="{{ avatar }}" alt="{{ task.assignee_name }}" class="w-6 h-6 rounded-full object-cover" style="flex:0 0 auto"><span>{{ task.assignee_name }}</span></span>{% else if task.assignee_id.is_some() %}<span class="inline-flex items-center gap-2"><span class="w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-[10px] font-semibold" style="flex:0 0 auto">{{ task.assignee_name.chars().next().unwrap_or('?') }}</span><span>{{ task.assignee_name }}</span></span>{% else %}<span class="text-gray-400">未分配</span>{% endif %}</td>
                             <td class="px-4 py-3 text-sm align-top">
@@ -163,7 +163,7 @@
                             </td>
                             <td class="px-4 py-3 text-sm align-top">{{ task.priority }}</td>
                             <td class="px-4 py-3 text-sm align-top">{% match task.due_date %}{% when Some(value) %}<span {% if task.overdue %}class="text-red-600 font-semibold"{% endif %}>{{ value }}</span>{% when None %}<span class="text-gray-400">未设置</span>{% endmatch %}</td>
-                            <td class="px-4 py-3 text-sm align-top">{% match task.live_days %}{% when Some(days) %}<span class="text-gray-600" title="Issue 创建于 {{ task.github_created_date }}">{{ days }} 天</span>{% when None %}<span class="text-gray-400">—</span>{% endmatch %}</td>
+                            <td class="px-4 py-3 text-sm align-top">{% match task.live_days %}{% when Some(days) %}<span class="text-gray-600" title="{{ task.live_tooltip }}">{{ days }} 天</span>{% when None %}<span class="text-gray-400">—</span>{% endmatch %}</td>
                             {% endif %}
                         </tr>
                         {% endfor %}
