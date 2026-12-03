@@ -105,9 +105,9 @@
                             <td class="px-4 py-3 text-sm text-gray-600 align-top">{{ task.project_name }}</td>
                             {% if task.can_edit %}
                             <td class="px-4 py-3 align-top">
-                                <select form="quick-{{ task.id }}" name="assignee_id" class="border border-gray-300 rounded text-sm p-1 bg-white">
+                                <select form="quick-{{ task.id }}" name="assignee_id" class="border border-gray-300 rounded text-sm p-1 bg-white"{% if task.github_url.is_some() %} title="GitHub issue 只能指派给已绑定 GitHub 账号的成员"{% endif %}>
                                     <option value="">未分配</option>
-                                    {% for assignee in assignees %}<option value="{{ assignee.id }}"{% if task.assignee_id_value() == assignee.id.to_string() %} selected{% endif %}>{{ assignee.display_name }}</option>{% endfor %}
+                                    {% for assignee in assignees %}{% if task.github_url.is_none() || assignee.github_login.is_some() || task.assignee_id_value() == assignee.id.to_string() %}<option value="{{ assignee.id }}"{% if task.assignee_id_value() == assignee.id.to_string() %} selected{% endif %}>{{ assignee.display_name }}{% if task.github_url.is_some() && assignee.github_login.is_none() %}（未绑定 GitHub）{% endif %}</option>{% endif %}{% endfor %}
                                 </select>
                             </td>
                             <td class="px-4 py-3 align-top">

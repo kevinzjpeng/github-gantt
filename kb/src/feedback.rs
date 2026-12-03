@@ -2,7 +2,8 @@ use crate::developer_matching::SuggestionView;
 use crate::issue_intelligence::AnalysisView;
 use crate::tasks::{
     build_project_access, classification_fingerprint, get_task, log_activity,
-    validate_assignee_is_project_member, ProjectAction, TaskPriority, TaskStatus,
+    validate_assignee_is_project_member, validate_github_assignee_binding, ProjectAction,
+    TaskPriority, TaskStatus,
 };
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -616,11 +617,19 @@ pub fn decide_assignment(
 ) -> Result<(), String> {
     transaction(conn, |conn| {
         let suggestion = conn.query_row(
-            "SELECT a.task_id,t.project_id,t.assignee_id FROM ai_issue_analyses a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
+            "SELECT a.task_id,t.project_id,t.assignee_id,t.github_issue_url
+             FROM ai_issue_analyses a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
             [analysis_id],
-            |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<i64>>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
         ).optional().map_err(|_| "读取派单建议失败".to_string())?.ok_or("派单建议不存在")?;
-        let (task_id, project_id, current_assignee) = suggestion;
+        let (task_id, project_id, current_assignee, github_url) = suggestion;
         let access = build_project_access(conn, user_id, project_id, is_admin)?;
         if !access.can(ProjectAction::AssignTask) || !access.is_member() && !is_admin {
             return Err("无权限采纳派单建议".to_string());
@@ -642,6 +651,12 @@ pub fn decide_assignment(
         };
         if decision != Decision::Rejected {
             validate_assignee_is_project_member(conn, project_id, selected)?;
+            validate_github_assignee_binding(
+                conn,
+                github_url.as_deref(),
+                current_assignee,
+                selected,
+            )?;
             conn.execute(
                 "UPDATE tasks SET assignee_id=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2",
                 params![selected, task_id],

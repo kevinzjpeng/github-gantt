@@ -469,6 +469,39 @@ pub fn validate_assignee_is_project_member(
     Ok(())
 }
 
+pub fn validate_github_assignee_binding(
+    conn: &Connection,
+    github_url: Option<&str>,
+    current_assignee_id: Option<i64>,
+    next_assignee_id: Option<i64>,
+) -> Result<(), String> {
+    if github_url.is_none() {
+        return Ok(());
+    }
+    let Some(next_assignee_id) = next_assignee_id else {
+        return Ok(());
+    };
+    // A pre-existing assignment made before the binding rule may stay until
+    // somebody actually reassigns the issue.
+    if Some(next_assignee_id) == current_assignee_id {
+        return Ok(());
+    }
+    let bound: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM users
+                 WHERE id = ?1 AND COALESCE(TRIM(github_login), '') <> ''
+             )",
+            [next_assignee_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to check GitHub binding: {}", error))?;
+    if bound == 0 {
+        return Err("GitHub issue 只能指派给已绑定 GitHub 账号的成员".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskInput {
     pub project_id: i64,
@@ -599,6 +632,7 @@ pub struct UserOption {
     pub id: i64,
     pub display_name: String,
     pub username: String,
+    pub github_login: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -740,6 +774,12 @@ pub fn update_task_fields(
     validate_text(&input.title, 1, 200, "任务标题")?;
     validate_text(input.description.trim(), 0, 20000, "任务描述")?;
     validate_assignee_is_project_member(conn, input.project_id, input.assignee_id)?;
+    validate_github_assignee_binding(
+        conn,
+        task.github_url.as_deref(),
+        task.assignee_id,
+        input.assignee_id,
+    )?;
 
     let status = TaskStatus::parse(&input.status)?;
     let priority = TaskPriority::parse(&input.priority)?;
@@ -1342,7 +1382,10 @@ pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<Proje
 
 pub fn list_user_options(conn: &Connection) -> Result<Vec<UserOption>, String> {
     let mut statement = conn
-        .prepare("SELECT id, display_name, username FROM users ORDER BY display_name, username")
+        .prepare(
+            "SELECT id, display_name, username, github_login
+             FROM users ORDER BY display_name, username",
+        )
         .map_err(|error| format!("Failed to prepare user options: {}", error))?;
 
     let rows = statement
@@ -1351,6 +1394,7 @@ pub fn list_user_options(conn: &Connection) -> Result<Vec<UserOption>, String> {
                 id: row.get(0)?,
                 display_name: row.get(1)?,
                 username: row.get(2)?,
+                github_login: row.get(3)?,
             })
         })
         .map_err(|error| format!("Failed to query user options: {}", error))?;
@@ -1764,6 +1808,79 @@ mod tests {
         assert!(validate_assignee_is_project_member(&conn, project_id, None).is_ok());
         assert!(validate_assignee_is_project_member(&conn, project_id, Some(member_id)).is_ok());
         assert!(validate_assignee_is_project_member(&conn, project_id, Some(outsider_id)).is_err());
+    }
+
+    #[test]
+    fn github_assignments_require_a_bound_github_login() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "github binding");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let unbound_id = insert_user(&conn, "unbound", "user");
+        let bound_id = insert_user(&conn, "bound", "user");
+        conn.execute(
+            "UPDATE users SET github_login = 'bound-gh' WHERE id = ?1",
+            [bound_id],
+        )
+        .unwrap();
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, unbound_id, ProjectMemberRole::Member).unwrap();
+        add_project_member(&conn, project_id, bound_id, ProjectMemberRole::Member).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+
+        let issue = create_task(&conn, task_input(project_id, None), &access).unwrap();
+        conn.execute(
+            "UPDATE tasks SET github_issue_url = 'https://github.com/acme/repo/issues/1'
+             WHERE id = ?1",
+            [issue.id],
+        )
+        .unwrap();
+
+        let error = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(unbound_id)),
+            &access,
+        )
+        .unwrap_err();
+        assert!(error.contains("GitHub"));
+        assert_eq!(
+            get_task(&conn, issue.id).unwrap().unwrap().assignee_id,
+            None
+        );
+
+        let updated = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(bound_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(updated.assignee_id, Some(bound_id));
+
+        // A legacy assignment made before the rule may stay while other fields change.
+        conn.execute(
+            "UPDATE tasks SET assignee_id = ?1 WHERE id = ?2",
+            params![unbound_id, issue.id],
+        )
+        .unwrap();
+        let kept = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(unbound_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(kept.assignee_id, Some(unbound_id));
+
+        let local = create_task(&conn, task_input(project_id, None), &access).unwrap();
+        let local_updated = update_task_fields(
+            &conn,
+            local.id,
+            task_input(project_id, Some(unbound_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(local_updated.assignee_id, Some(unbound_id));
     }
 
     #[test]

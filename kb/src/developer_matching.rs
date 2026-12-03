@@ -110,6 +110,13 @@ pub fn save_profile(conn: &Connection, user_id: i64, input: &ProfileInput) -> Re
     Ok(())
 }
 
+fn has_github_binding(profile: &ProfileView) -> bool {
+    profile
+        .github_login
+        .as_deref()
+        .is_some_and(|login| !login.trim().is_empty())
+}
+
 pub fn list_profiles(conn: &Connection) -> Result<Vec<ProfileView>, String> {
     let mut statement = conn
         .prepare(
@@ -266,7 +273,7 @@ pub fn generate_for_report(
     let mut issue_statement = conn
         .prepare(
             "SELECT a.id,t.id,t.project_id,t.title,t.description,COALESCE(t.github_repo_id,0),
-                    t.assignee_id,COALESCE(r.full_name,'')
+                    t.assignee_id,COALESCE(r.full_name,''),t.github_issue_url IS NOT NULL
              FROM ai_issue_analyses a
              JOIN tasks t ON t.id=a.task_id
              LEFT JOIN github_repos r ON r.id=t.github_repo_id
@@ -285,14 +292,24 @@ pub fn generate_for_report(
                 row.get::<_, i64>(5)?,
                 row.get::<_, Option<i64>>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)? != 0,
             ))
         })
         .map_err(|_| "读取派单 Issue 失败".to_string())?;
 
     let mut created = 0;
     for row in issue_rows {
-        let (analysis_id, task_id, project_id, title, description, repo_id, assignee_id, repo_name) =
-            row.map_err(|_| "读取派单 Issue 失败".to_string())?;
+        let (
+            analysis_id,
+            task_id,
+            project_id,
+            title,
+            description,
+            repo_id,
+            assignee_id,
+            repo_name,
+            is_github_issue,
+        ) = row.map_err(|_| "读取派单 Issue 失败".to_string())?;
         let issue_text = format!("{} {} {}", title, description, repo_name);
         let mut candidates = Vec::new();
         for user_id in members.get(&project_id).into_iter().flatten() {
@@ -302,6 +319,9 @@ pub fn generate_for_report(
             let Some(profile) = profiles.get(user_id) else {
                 continue;
             };
+            if is_github_issue && !has_github_binding(profile) {
+                continue;
+            }
             let (skill, matched_skills) = skill_fit(&profile.skills, &issue_text);
             let available = availability(
                 profile.open_tasks,
@@ -408,6 +428,7 @@ pub fn suggestions_for_report(
              JOIN tasks t ON t.id=s.task_id
              JOIN users u ON u.id=s.user_id
              WHERE a.report_id=?1
+               AND (t.github_issue_url IS NULL OR COALESCE(TRIM(u.github_login), '') <> '')
              ORDER BY a.score DESC,s.rank,s.id",
         )
         .map_err(|_| "读取派单建议失败".to_string())?;
@@ -464,10 +485,10 @@ pub fn suggest_for_task(
     hours_per_task: i64,
     limit: usize,
 ) -> Result<Vec<TaskCandidate>, String> {
-    let (project_id, title, description, repo_id, assignee_id, repo_name) = conn
+    let (project_id, title, description, repo_id, assignee_id, repo_name, is_github_issue) = conn
         .query_row(
             "SELECT t.project_id,t.title,t.description,COALESCE(t.github_repo_id,0),
-                    t.assignee_id,COALESCE(r.full_name,'')
+                    t.assignee_id,COALESCE(r.full_name,''),t.github_issue_url IS NOT NULL
              FROM tasks t LEFT JOIN github_repos r ON r.id=t.github_repo_id
              WHERE t.id=?1",
             [task_id],
@@ -479,6 +500,7 @@ pub fn suggest_for_task(
                     row.get::<_, i64>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)? != 0,
                 ))
             },
         )
@@ -528,6 +550,9 @@ pub fn suggest_for_task(
         let Some(profile) = profiles.get(&user_id) else {
             continue;
         };
+        if is_github_issue && !has_github_binding(profile) {
+            continue;
+        }
         let (skill, matched_skills) = skill_fit(&profile.skills, &issue_text);
         let available = availability(
             profile.open_tasks,
@@ -638,8 +663,22 @@ mod tests {
         .unwrap();
         let carol = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO project_members (project_id,user_id,role) VALUES (?1,?2,'member'),(?1,?3,'member')",
-            params![project_id, alice, bob],
+            "INSERT INTO users (username,password_hash,display_name,role) VALUES ('dave','x','Dave','user')",
+            [],
+        )
+        .unwrap();
+        let dave = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE users SET github_login='alice-gh' WHERE id=?1",
+            [alice],
+        )
+        .unwrap();
+        conn.execute("UPDATE users SET github_login='bob-gh' WHERE id=?1", [bob])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO project_members (project_id,user_id,role)
+             VALUES (?1,?2,'member'),(?1,?3,'member'),(?1,?4,'member')",
+            params![project_id, alice, bob, dave],
         )
         .unwrap();
         conn.execute(
@@ -655,8 +694,10 @@ mod tests {
         .unwrap();
         let repo_id = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO tasks (project_id,title,description,source,github_repo_id,github_issue_number,status,priority)
-             VALUES (?1,'Linux camera crash','details','github',?2,1,'todo','high')",
+            "INSERT INTO tasks (project_id,title,description,source,github_repo_id,github_issue_number,
+                                github_issue_url,status,priority)
+             VALUES (?1,'Linux camera crash','details','github',?2,1,
+                     'https://github.com/org/repo/issues/1','todo','high')",
             params![project_id, repo_id],
         )
         .unwrap();
@@ -709,6 +750,17 @@ mod tests {
             },
         )
         .unwrap();
+        save_profile(
+            &conn,
+            dave,
+            &ProfileInput {
+                skills: vec!["Linux".to_string()],
+                weekly_capacity_hours: 40,
+                wip_limit: 10,
+                notes: String::new(),
+            },
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO ai_analysis_reports (triggered_by_id,status) VALUES (?1,'ok')",
             [alice],
@@ -726,6 +778,12 @@ mod tests {
         assert_eq!(created, 2);
         let suggestions = suggestions_for_report(&conn, report_id).unwrap();
         assert_eq!(suggestions.len(), 2);
+        assert!(
+            suggestions
+                .iter()
+                .all(|suggestion| suggestion.user_id != dave),
+            "members without a bound GitHub login must not be suggested for issues"
+        );
         assert_eq!(suggestions[0].user_id, alice);
         assert_eq!(suggestions[1].user_id, bob);
         assert_eq!(suggestions[0].rank, 1);
@@ -739,5 +797,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(assignee, None);
+
+        let issue_candidates = suggest_for_task(&conn, task_id, 4, 3).unwrap();
+        assert!(
+            issue_candidates
+                .iter()
+                .all(|candidate| candidate.user_id != dave),
+            "single-issue matching must also skip unbound members"
+        );
+
+        conn.execute(
+            "INSERT INTO tasks (project_id,title,description,status,priority)
+             VALUES (?1,'Local chore','details','todo','medium')",
+            [project_id],
+        )
+        .unwrap();
+        let local_task_id = conn.last_insert_rowid();
+        let local_candidates = suggest_for_task(&conn, local_task_id, 4, 3).unwrap();
+        assert!(
+            local_candidates
+                .iter()
+                .any(|candidate| candidate.user_id == dave),
+            "a task that is not a GitHub issue may still go to an unbound member"
+        );
     }
 }

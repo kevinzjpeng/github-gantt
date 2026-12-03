@@ -513,6 +513,21 @@ fn is_project_member(conn: &Connection, project_id: i64, user_id: i64) -> Result
     Ok(value != 0)
 }
 
+/// GitHub issues are assigned only through an explicitly bound GitHub account;
+/// name and username matches must not put work on somebody's plate.
+fn resolve_assignee(conn: &Connection, login: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id FROM users
+         WHERE lower(COALESCE(github_login, '')) = lower(?1)
+         ORDER BY id
+         LIMIT 1",
+        [login],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(|error| format!("Failed to match GitHub assignee: {}", error))
+}
+
 /// Only assign a synced task to somebody who can actually see the project.
 fn assignee_for_issue(
     conn: &Connection,
@@ -522,7 +537,7 @@ fn assignee_for_issue(
     let Some(login) = first_assignee_login(issue) else {
         return Ok(None);
     };
-    let Some(user_id) = resolve_login(conn, &login)? else {
+    let Some(user_id) = resolve_assignee(conn, &login)? else {
         return Ok(None);
     };
     if is_project_member(conn, project_id, user_id)? {
@@ -1452,7 +1467,8 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         db::initialize(&mut conn).unwrap();
         conn.execute(
-            "UPDATE users SET username = 'kevinzjpeng' WHERE role = 'admin'",
+            "UPDATE users SET username = 'kevinzjpeng', github_login = 'kevinzjpeng'
+             WHERE role = 'admin'",
             [],
         )
         .unwrap();
@@ -1952,6 +1968,56 @@ mod tests {
             params![project_id, user_id],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn assignees_need_a_bound_github_login_not_just_a_name_match() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, en_name)
+             VALUES ('feishu_name_match', 'x', '名字匹配', 'user', 'name-match')",
+            [],
+        )
+        .unwrap();
+        let user_id = conn.last_insert_rowid();
+        add_project_member(&conn, plan.project_id, user_id);
+
+        let mut by_username = sample_issue(44, "2026-11-01T00:00:00Z");
+        by_username["assignees"] = json!([{ "login": "feishu_name_match" }]);
+        upsert_issue(&conn, &plan, &issue(by_username)).unwrap();
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 44",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            assigned, None,
+            "an unbound username match must not receive a GitHub issue"
+        );
+
+        conn.execute(
+            "UPDATE users SET github_login = 'name-match' WHERE id = ?1",
+            [user_id],
+        )
+        .unwrap();
+        let mut by_binding = sample_issue(44, "2026-11-01T00:00:00Z");
+        by_binding["assignees"] = json!([{ "login": "NAME-MATCH" }]);
+        upsert_issue(&conn, &plan, &issue(by_binding)).unwrap();
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 44",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            assigned,
+            Some(user_id),
+            "binding the account makes the assignee eligible"
+        );
     }
 
     #[test]

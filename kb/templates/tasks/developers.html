@@ -110,7 +110,7 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ card.profile.user_id }}">
                     <label>技能标签（逗号分隔）<input name="skills" value="{{ card.profile.skills_text }}" maxlength="500" class="mt-1 w-full border rounded p-2" placeholder="Rust, Linux, Camera"></label>
-                    <label>GitHub 账号（用于自动指派 issue）<input name="github_login" value="{{ card.profile.github_login_text() }}" maxlength="39" class="mt-1 w-full border rounded p-2" placeholder="例如 TSTC123"></label>
+                    <label>GitHub 账号（绑定后才能承接自动指派的 issue）<input name="github_login" value="{{ card.profile.github_login_text() }}" maxlength="39" class="mt-1 w-full border rounded p-2" placeholder="例如 TSTC123"></label>
                     <div class="grid grid-cols-2 gap-3">
                         <label>每周容量（小时）<input name="weekly_capacity_hours" type="number" min="0" max="80" value="{{ card.profile.weekly_capacity_hours }}" class="mt-1 w-full border rounded p-2"></label>
                         <label>WIP 上限<input name="wip_limit" type="number" min="0" max="20" value="{{ card.profile.wip_limit }}" class="mt-1 w-full border rounded p-2"></label>
