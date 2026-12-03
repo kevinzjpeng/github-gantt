@@ -182,6 +182,8 @@ pub struct GitHubIssue {
     #[serde(default)]
     pub html_url: String,
     #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
     pub closed_at: Option<String>,
@@ -585,6 +587,7 @@ pub fn upsert_issue(
     let status = map_status(issue);
     let priority = map_priority(&issue.labels);
     let description = issue_description(issue);
+    let issue_created_at = github_time_to_sql(&issue.created_at);
     let issue_updated_at = github_time_to_sql(&issue.updated_at);
     let completed_at = matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
         .then(|| github_date(issue.closed_at.as_deref()).or_else(|| issue_updated_at.clone()))
@@ -593,7 +596,7 @@ pub fn upsert_issue(
 
     let existing = conn
         .query_row(
-            "SELECT id, updated_at, github_updated_at, assignee_id FROM tasks
+            "SELECT id, updated_at, github_updated_at, assignee_id, github_created_at FROM tasks
              WHERE github_repo_id = ?1 AND github_issue_number = ?2",
             params![plan.repo_id, issue.number],
             |row| {
@@ -602,6 +605,7 @@ pub fn upsert_issue(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -611,7 +615,9 @@ pub fn upsert_issue(
     conn.execute_batch("SAVEPOINT github_issue_upsert")
         .map_err(|error| format!("Failed to start issue update: {}", error))?;
     let result = (|| -> Result<UpsertOutcome, String> {
-        let Some((task_id, local_updated_at, seen, existing_assignee)) = existing else {
+        let Some((task_id, local_updated_at, seen, existing_assignee, existing_created_at)) =
+            existing
+        else {
             let assignee_id = assignee_for_issue(conn, plan.project_id, issue)?;
             let author = author_login(issue);
             let created_by_id = resolve_login(conn, &author)?;
@@ -620,8 +626,8 @@ pub fn upsert_issue(
                     project_id, title, description, status, priority, assignee_id,
                     start_date, due_date, created_by_id, created_by_name, completed_at,
                     source, github_repo_id, github_issue_number, github_issue_url,
-                    github_updated_at, github_synced_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, 'github', ?10, ?11, ?12, ?13, ?14)",
+                    github_created_at, github_updated_at, github_synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, 'github', ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     plan.project_id,
                     title,
@@ -635,6 +641,7 @@ pub fn upsert_issue(
                     plan.repo_id,
                     issue.number,
                     issue.html_url,
+                    issue_created_at,
                     issue_updated_at,
                     synced_at
                 ],
@@ -650,6 +657,21 @@ pub fn upsert_issue(
             )?;
             return Ok(UpsertOutcome::Created);
         };
+
+        if existing_created_at.is_none() {
+            if let Some(created) = &issue_created_at {
+                conn.execute(
+                    "UPDATE tasks SET github_created_at=?1 WHERE id=?2 AND github_created_at IS NULL",
+                    params![created, task_id],
+                )
+                .map_err(|error| {
+                    format!(
+                        "Failed to backfill issue {} creation time: {}",
+                        issue.number, error
+                    )
+                })?;
+            }
+        }
 
         if let (Some(issue_updated_at), Some(seen)) = (&issue_updated_at, &seen) {
             if issue_updated_at <= seen {
@@ -1885,6 +1907,49 @@ mod tests {
             .unwrap();
         assert_eq!(title_len, MAX_TITLE_CHARS as i64);
         assert!(body_len <= (MAX_DESCRIPTION_CHARS + 200) as i64);
+    }
+
+    #[test]
+    fn synced_issues_store_and_backfill_their_creation_time() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+
+        let mut payload = sample_issue(50, "2026-11-01T00:00:00Z");
+        payload["created_at"] = json!("2026-10-01T08:30:00Z");
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(payload.clone())).unwrap(),
+            UpsertOutcome::Created
+        );
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT github_created_at FROM tasks WHERE github_issue_number = 50",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("2026-10-01 08:30:00"));
+
+        conn.execute(
+            "UPDATE tasks SET github_created_at = NULL WHERE github_issue_number = 50",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            upsert_issue(&conn, &plan, &issue(payload)).unwrap(),
+            UpsertOutcome::Unchanged
+        );
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT github_created_at FROM tasks WHERE github_issue_number = 50",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some("2026-10-01 08:30:00"),
+            "a re-sync backfills rows imported before the column existed"
+        );
     }
 
     #[test]

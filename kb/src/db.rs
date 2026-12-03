@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 16;
+const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -59,6 +59,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Task guidance history migration failed: {}", error))?,
             15 => ensure_project_responsible_team_schema(&transaction)
                 .map_err(|error| format!("Project responsible team migration failed: {}", error))?,
+            16 => ensure_task_github_created_schema(&transaction)
+                .map_err(|error| format!("Task GitHub created time migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -711,6 +713,10 @@ fn ensure_project_responsible_team_schema(conn: &Connection) -> rusqlite::Result
         "responsible",
         "INTEGER NOT NULL DEFAULT 0",
     )
+}
+
+fn ensure_task_github_created_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "tasks", "github_created_at", "DATETIME")
 }
 
 fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {

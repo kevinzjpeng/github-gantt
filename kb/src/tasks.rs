@@ -628,6 +628,8 @@ pub struct TaskView {
     pub can_update: bool,
     pub can_edit: bool,
     pub github_url: Option<String>,
+    pub github_created_date: String,
+    pub live_days: Option<i64>,
     pub github_assignee_ids: Vec<i64>,
 }
 
@@ -1138,7 +1140,7 @@ pub fn list_tasks(
                           AND pm_editor.user_id = :user_id
                           AND pm_editor.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_edit,
-                    t.github_issue_url, u.avatar_url
+                    t.github_issue_url, u.avatar_url, t.github_created_at, t.completed_at
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id
@@ -1195,6 +1197,8 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
     let status: String = row.get(4)?;
     let priority: String = row.get(5)?;
     let due_date: Option<String> = row.get(8)?;
+    let github_created_at: Option<String> = row.get(13)?;
+    let completed_at: Option<String> = row.get(14)?;
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let status = TaskStatus::parse(&status).map_err(|error| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
@@ -1202,6 +1206,16 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
     let priority = TaskPriority::parse(&priority).map_err(|error| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
     })?;
+    let live_days = github_live_days(
+        github_created_at.as_deref(),
+        completed_at.as_deref(),
+        &status,
+        &today,
+    );
+    let github_created_date = github_created_at
+        .as_deref()
+        .map(|value| value.chars().take(10).collect())
+        .unwrap_or_default();
 
     Ok(TaskView {
         id: row.get(0)?,
@@ -1222,8 +1236,28 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         can_update: row.get::<_, i64>(9)? != 0,
         can_edit: row.get::<_, i64>(10)? != 0,
         github_url: row.get(11)?,
+        github_created_date,
+        live_days,
         github_assignee_ids: Vec::new(),
     })
+}
+
+/// Days a GitHub issue has been alive: creation → today while open, creation →
+/// completion once done or cancelled.
+fn github_live_days(
+    created_at: Option<&str>,
+    completed_at: Option<&str>,
+    status: &TaskStatus,
+    today: &str,
+) -> Option<i64> {
+    let created = NaiveDate::parse_from_str(created_at?.get(..10)?, "%Y-%m-%d").ok()?;
+    let end_raw = if matches!(status, TaskStatus::Done | TaskStatus::Cancelled) {
+        completed_at.unwrap_or(today)
+    } else {
+        today
+    };
+    let end = NaiveDate::parse_from_str(end_raw.get(..10).unwrap_or(end_raw), "%Y-%m-%d").ok()?;
+    Some((end - created).num_days().max(0))
 }
 
 /// Fills the per-task GitHub assignee whitelist so the list template can tell
@@ -1336,7 +1370,7 @@ pub fn list_project_tasks(
                           AND pm_editor.user_id = ?2
                           AND pm_editor.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_edit,
-                    t.github_issue_url, u.avatar_url
+                    t.github_issue_url, u.avatar_url, t.github_created_at, t.completed_at
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id
@@ -1861,6 +1895,41 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn github_issue_live_time_runs_until_today_or_completion() {
+        let open = TaskStatus::Todo;
+        assert_eq!(
+            github_live_days(Some("2026-11-01 08:30:00"), None, &open, "2026-12-03"),
+            Some(32)
+        );
+        let done = TaskStatus::Done;
+        assert_eq!(
+            github_live_days(
+                Some("2026-10-01 00:00:00"),
+                Some("2026-11-20 10:00:00"),
+                &done,
+                "2026-12-03"
+            ),
+            Some(50),
+            "a finished issue stops ageing at its completion date"
+        );
+        assert_eq!(
+            github_live_days(Some("2026-10-01 00:00:00"), None, &done, "2026-12-03"),
+            Some(63),
+            "a finished issue without a completion date falls back to today"
+        );
+        assert_eq!(
+            github_live_days(None, None, &open, "2026-12-03"),
+            None,
+            "manual tasks carry no issue age"
+        );
+        assert_eq!(
+            github_live_days(Some("2026-12-10 00:00:00"), None, &open, "2026-12-03"),
+            Some(0),
+            "a clock skew must not yield a negative age"
+        );
     }
 
     #[test]
