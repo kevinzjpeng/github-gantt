@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 15;
+const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -57,6 +57,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Task AI investigation migration failed: {}", error))?,
             14 => ensure_task_guidance_edits_schema(&transaction)
                 .map_err(|error| format!("Task guidance history migration failed: {}", error))?,
+            15 => ensure_project_responsible_team_schema(&transaction)
+                .map_err(|error| format!("Project responsible team migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -699,6 +701,15 @@ fn ensure_task_guidance_edits_schema(conn: &Connection) -> rusqlite::Result<()> 
         );
         CREATE INDEX IF NOT EXISTS idx_task_guidance_edits_task
             ON task_guidance_edits(task_id, id);",
+    )
+}
+
+fn ensure_project_responsible_team_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(
+        conn,
+        "project_members",
+        "responsible",
+        "INTEGER NOT NULL DEFAULT 0",
     )
 }
 

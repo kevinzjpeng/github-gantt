@@ -4,6 +4,7 @@ use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -181,6 +182,7 @@ pub struct ProjectMember {
     pub username: String,
     pub display_name: String,
     pub role: ProjectMemberRole,
+    pub responsible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -420,7 +422,7 @@ pub fn list_project_members(
 ) -> Result<Vec<ProjectMember>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT pm.user_id, u.username, u.display_name, pm.role
+            "SELECT pm.user_id, u.username, u.display_name, pm.role, pm.responsible
              FROM project_members pm
              JOIN users u ON u.id = pm.user_id
              WHERE pm.project_id = ?1
@@ -436,22 +438,94 @@ pub fn list_project_members(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 role,
+                row.get::<_, i64>(4)? != 0,
             ))
         })
         .map_err(|error| format!("Failed to query project members: {}", error))?;
 
     rows.map(|row| {
         row.map_err(|error| format!("Failed to read project member: {}", error))
-            .and_then(|(user_id, username, display_name, role)| {
+            .and_then(|(user_id, username, display_name, role, responsible)| {
                 ProjectMemberRole::parse(&role).map(|role| ProjectMember {
                     user_id,
                     username,
                     display_name,
                     role,
+                    responsible,
                 })
             })
     })
     .collect()
+}
+
+pub fn set_project_member_responsible(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+    responsible: bool,
+) -> Result<(), String> {
+    if project_member_role(conn, project_id, user_id)?.is_none() {
+        return Err("User is not a project member".to_string());
+    }
+
+    conn.execute(
+        "UPDATE project_members SET responsible = ?1 WHERE project_id = ?2 AND user_id = ?3",
+        params![responsible as i64, project_id, user_id],
+    )
+    .map_err(|error| format!("Failed to update responsible team: {}", error))?;
+    Ok(())
+}
+
+fn project_has_responsible_team(conn: &Connection, project_id: i64) -> Result<bool, String> {
+    let value: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM project_members
+                 WHERE project_id = ?1 AND responsible = 1
+             )",
+            [project_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to check responsible team: {}", error))?;
+    Ok(value != 0)
+}
+
+fn list_responsible_member_ids(conn: &Connection, project_id: i64) -> Result<Vec<i64>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT user_id FROM project_members
+             WHERE project_id = ?1 AND responsible = 1
+             ORDER BY user_id",
+        )
+        .map_err(|error| format!("Failed to prepare responsible team: {}", error))?;
+    let rows = statement
+        .query_map([project_id], |row| row.get::<_, i64>(0))
+        .map_err(|error| format!("Failed to query responsible team: {}", error))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read responsible team: {}", error))
+}
+
+/// Once a project configures a responsible team, GitHub issues may only go to
+/// that team; an empty team keeps the earlier all-members behaviour.
+pub fn is_responsible_assignee(
+    conn: &Connection,
+    project_id: i64,
+    user_id: i64,
+) -> Result<bool, String> {
+    if !project_has_responsible_team(conn, project_id)? {
+        return Ok(true);
+    }
+    let value: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM project_members
+                 WHERE project_id = ?1 AND user_id = ?2 AND responsible = 1
+             )",
+            params![project_id, user_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to check responsible membership: {}", error))?;
+    Ok(value != 0)
 }
 
 pub fn validate_assignee_is_project_member(
@@ -502,6 +576,30 @@ pub fn validate_github_assignee_binding(
     Ok(())
 }
 
+pub fn validate_github_assignee_team(
+    conn: &Connection,
+    project_id: i64,
+    github_url: Option<&str>,
+    current_assignee_id: Option<i64>,
+    next_assignee_id: Option<i64>,
+) -> Result<(), String> {
+    if github_url.is_none() {
+        return Ok(());
+    }
+    let Some(next_assignee_id) = next_assignee_id else {
+        return Ok(());
+    };
+    // Same legacy allowance as the binding rule: changing other fields must not
+    // force a reassignment of an issue handed out before the team existed.
+    if Some(next_assignee_id) == current_assignee_id {
+        return Ok(());
+    }
+    if !is_responsible_assignee(conn, project_id, next_assignee_id)? {
+        return Err("GitHub issue 只能指派给该项目负责团队的成员".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskInput {
     pub project_id: i64,
@@ -530,6 +628,7 @@ pub struct TaskView {
     pub can_update: bool,
     pub can_edit: bool,
     pub github_url: Option<String>,
+    pub github_assignee_ids: Vec<i64>,
 }
 
 impl TaskView {
@@ -537,6 +636,10 @@ impl TaskView {
         self.assignee_id
             .map(|assignee_id| assignee_id.to_string())
             .unwrap_or_default()
+    }
+
+    pub fn can_assign_github(&self, user_id: &i64) -> bool {
+        self.github_assignee_ids.contains(user_id)
     }
 
     pub fn due_date_value(&self) -> String {
@@ -779,6 +882,13 @@ pub fn update_task_fields(
     validate_assignee_is_project_member(conn, input.project_id, input.assignee_id)?;
     validate_github_assignee_binding(
         conn,
+        task.github_url.as_deref(),
+        task.assignee_id,
+        input.assignee_id,
+    )?;
+    validate_github_assignee_team(
+        conn,
+        task.project_id,
         task.github_url.as_deref(),
         task.assignee_id,
         input.assignee_id,
@@ -1074,8 +1184,11 @@ pub fn list_tasks(
         )
         .map_err(|error| format!("Failed to query tasks: {}", error))?;
 
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read tasks: {}", error))
+    let mut tasks = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read tasks: {}", error))?;
+    annotate_github_assignees(conn, &mut tasks)?;
+    Ok(tasks)
 }
 
 fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
@@ -1109,7 +1222,96 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         can_update: row.get::<_, i64>(9)? != 0,
         can_edit: row.get::<_, i64>(10)? != 0,
         github_url: row.get(11)?,
+        github_assignee_ids: Vec::new(),
     })
+}
+
+/// Fills the per-task GitHub assignee whitelist so the list template can tell
+/// which dropdown entries are legal without knowing about teams itself.
+fn annotate_github_assignees(conn: &Connection, tasks: &mut [TaskView]) -> Result<(), String> {
+    if tasks.iter().all(|task| task.github_url.is_none()) {
+        return Ok(());
+    }
+
+    #[derive(Default)]
+    struct TeamState {
+        configured: bool,
+        bound_ids: Vec<i64>,
+        responsible_bound_ids: Vec<i64>,
+    }
+
+    let mut statement = conn
+        .prepare(
+            "SELECT pm.project_id, pm.user_id, pm.responsible,
+                    COALESCE(TRIM(u.github_login), '') <> ''
+             FROM project_members pm
+             JOIN users u ON u.id = pm.user_id",
+        )
+        .map_err(|error| format!("Failed to prepare GitHub assignee teams: {}", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })
+        .map_err(|error| format!("Failed to query GitHub assignee teams: {}", error))?;
+
+    let mut teams: HashMap<i64, TeamState> = HashMap::new();
+    for row in rows {
+        let (project_id, user_id, responsible, bound) =
+            row.map_err(|error| format!("Failed to read GitHub assignee team: {}", error))?;
+        let team = teams.entry(project_id).or_default();
+        if responsible {
+            team.configured = true;
+        }
+        if bound {
+            team.bound_ids.push(user_id);
+        }
+        if bound && responsible {
+            team.responsible_bound_ids.push(user_id);
+        }
+    }
+
+    for task in tasks.iter_mut().filter(|task| task.github_url.is_some()) {
+        if let Some(team) = teams.get(&task.project_id) {
+            task.github_assignee_ids = if team.configured {
+                team.responsible_bound_ids.clone()
+            } else {
+                team.bound_ids.clone()
+            };
+        }
+    }
+    Ok(())
+}
+
+pub fn assignee_options_for_task(
+    conn: &Connection,
+    project_id: i64,
+    github_url: Option<&str>,
+    current_assignee_id: Option<i64>,
+    options: Vec<UserOption>,
+) -> Result<Vec<UserOption>, String> {
+    if github_url.is_none() {
+        return Ok(options);
+    }
+    let restricted = project_has_responsible_team(conn, project_id)?;
+    let responsible_ids = if restricted {
+        list_responsible_member_ids(conn, project_id)?
+    } else {
+        Vec::new()
+    };
+    Ok(options
+        .into_iter()
+        .filter(|option| {
+            if Some(option.id) == current_assignee_id {
+                return true;
+            }
+            option.github_login.is_some() && (!restricted || responsible_ids.contains(&option.id))
+        })
+        .collect())
 }
 
 pub fn list_project_tasks(
@@ -1155,8 +1357,11 @@ pub fn list_project_tasks(
         .query_map(params![project_id, user_id, is_admin as i64], map_task_view)
         .map_err(|error| format!("Failed to query project tasks: {}", error))?;
 
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read project tasks: {}", error))
+    let mut tasks = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read project tasks: {}", error))?;
+    annotate_github_assignees(conn, &mut tasks)?;
+    Ok(tasks)
 }
 
 pub fn list_comments(conn: &Connection, task_id: i64) -> Result<Vec<TaskComment>, String> {
@@ -1803,6 +2008,195 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Todo);
         assert_eq!(task.priority, TaskPriority::Medium);
         assert!(get_task(&conn, unassigned).unwrap().is_some());
+    }
+
+    #[test]
+    fn responsible_team_limits_github_assignments_once_configured() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "responsible team");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let member_id = insert_user(&conn, "member", "user");
+        let teammate_id = insert_user(&conn, "teammate", "user");
+        conn.execute(
+            "UPDATE users SET github_login = 'member-gh' WHERE id = ?1",
+            [member_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE users SET github_login = 'teammate-gh' WHERE id = ?1",
+            [teammate_id],
+        )
+        .unwrap();
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        add_project_member(&conn, project_id, member_id, ProjectMemberRole::Member).unwrap();
+        add_project_member(&conn, project_id, teammate_id, ProjectMemberRole::Member).unwrap();
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+
+        // No responsible team yet: every bound member stays eligible.
+        let issue = create_task(&conn, task_input(project_id, None), &access).unwrap();
+        conn.execute(
+            "UPDATE tasks SET github_issue_url = 'https://github.com/acme/repo/issues/7'
+             WHERE id = ?1",
+            [issue.id],
+        )
+        .unwrap();
+        let assigned = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(member_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(assigned.assignee_id, Some(member_id));
+
+        set_project_member_responsible(&conn, project_id, teammate_id, true).unwrap();
+        let members = list_project_members(&conn, project_id).unwrap();
+        assert_eq!(
+            members.iter().filter(|member| member.responsible).count(),
+            1
+        );
+        assert!(
+            members
+                .iter()
+                .find(|member| member.user_id == teammate_id)
+                .unwrap()
+                .responsible
+        );
+
+        // A legacy assignee outside the team may stay while other fields change.
+        let kept = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(member_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(kept.assignee_id, Some(member_id));
+
+        conn.execute(
+            "UPDATE tasks SET assignee_id = NULL WHERE id = ?1",
+            [issue.id],
+        )
+        .unwrap();
+        let error = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(member_id)),
+            &access,
+        )
+        .unwrap_err();
+        assert!(error.contains("负责团队"));
+
+        let updated = update_task_fields(
+            &conn,
+            issue.id,
+            task_input(project_id, Some(teammate_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(updated.assignee_id, Some(teammate_id));
+
+        // Local tasks may still be assigned to any project member.
+        let local = create_task(&conn, task_input(project_id, None), &access).unwrap();
+        let local_updated = update_task_fields(
+            &conn,
+            local.id,
+            task_input(project_id, Some(member_id)),
+            &access,
+        )
+        .unwrap();
+        assert_eq!(local_updated.assignee_id, Some(member_id));
+
+        assert!(set_project_member_responsible(&conn, project_id, 9999, true).is_err());
+    }
+
+    #[test]
+    fn github_issue_assignee_options_follow_the_responsible_team() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "options");
+        let owner_id = insert_user(&conn, "owner", "user");
+        let bound_id = insert_user(&conn, "bound", "user");
+        let teammate_id = insert_user(&conn, "teammate", "user");
+        let unbound_id = insert_user(&conn, "unbound", "user");
+        conn.execute(
+            "UPDATE users SET github_login = 'bound-gh' WHERE id = ?1",
+            [bound_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE users SET github_login = 'teammate-gh' WHERE id = ?1",
+            [teammate_id],
+        )
+        .unwrap();
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        for user_id in [bound_id, teammate_id, unbound_id] {
+            add_project_member(&conn, project_id, user_id, ProjectMemberRole::Member).unwrap();
+        }
+        let access = build_project_access(&conn, owner_id, project_id, false).unwrap();
+        let issue = create_task(&conn, task_input(project_id, None), &access).unwrap();
+        conn.execute(
+            "UPDATE tasks SET github_issue_url = 'https://github.com/acme/repo/issues/8'
+             WHERE id = ?1",
+            [issue.id],
+        )
+        .unwrap();
+        let local = create_task(&conn, task_input(project_id, None), &access).unwrap();
+
+        let filters = TaskFilters {
+            project_id: Some(project_id),
+            ..TaskFilters::default()
+        };
+        let views = list_tasks(&conn, &filters, owner_id, false).unwrap();
+        let issue_view = views.iter().find(|view| view.id == issue.id).unwrap();
+        let local_view = views.iter().find(|view| view.id == local.id).unwrap();
+        assert!(issue_view.can_assign_github(&bound_id));
+        assert!(issue_view.can_assign_github(&teammate_id));
+        assert!(!issue_view.can_assign_github(&unbound_id));
+        assert!(local_view.github_assignee_ids.is_empty());
+
+        let options = list_user_options(&conn).unwrap();
+        let option_ids =
+            |options: &[UserOption]| options.iter().map(|option| option.id).collect::<Vec<_>>();
+
+        let eligible = assignee_options_for_task(
+            &conn,
+            project_id,
+            issue_view.github_url.as_deref(),
+            None,
+            options.clone(),
+        )
+        .unwrap();
+        let eligible_ids = option_ids(&eligible);
+        assert!(eligible_ids.contains(&bound_id));
+        assert!(eligible_ids.contains(&teammate_id));
+        assert!(!eligible_ids.contains(&unbound_id));
+
+        set_project_member_responsible(&conn, project_id, teammate_id, true).unwrap();
+        let eligible = assignee_options_for_task(
+            &conn,
+            project_id,
+            issue_view.github_url.as_deref(),
+            None,
+            options.clone(),
+        )
+        .unwrap();
+        let eligible_ids = option_ids(&eligible);
+        assert!(eligible_ids.contains(&teammate_id));
+        assert!(!eligible_ids.contains(&bound_id));
+
+        let with_legacy = assignee_options_for_task(
+            &conn,
+            project_id,
+            issue_view.github_url.as_deref(),
+            Some(bound_id),
+            options.clone(),
+        )
+        .unwrap();
+        assert!(option_ids(&with_legacy).contains(&bound_id));
+
+        let local_options =
+            assignee_options_for_task(&conn, project_id, None, None, options).unwrap();
+        assert!(option_ids(&local_options).contains(&unbound_id));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! be added without new tables. A watched repository maps one GitHub repository
 //! onto one knowledge-base project; issues of that repository become tasks.
 
-use crate::tasks::{TaskPriority, TaskStatus};
+use crate::tasks::{is_responsible_assignee, TaskPriority, TaskStatus};
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -528,7 +528,8 @@ fn resolve_assignee(conn: &Connection, login: &str) -> Result<Option<i64>, Strin
     .map_err(|error| format!("Failed to match GitHub assignee: {}", error))
 }
 
-/// Only assign a synced task to somebody who can actually see the project.
+/// Only assign a synced task to somebody who can actually see the project and,
+/// once the project has a responsible team, belongs to that team.
 fn assignee_for_issue(
     conn: &Connection,
     project_id: i64,
@@ -540,11 +541,13 @@ fn assignee_for_issue(
     let Some(user_id) = resolve_assignee(conn, &login)? else {
         return Ok(None);
     };
-    if is_project_member(conn, project_id, user_id)? {
-        Ok(Some(user_id))
-    } else {
-        Ok(None)
+    if !is_project_member(conn, project_id, user_id)? {
+        return Ok(None);
     }
+    if !is_responsible_assignee(conn, project_id, user_id)? {
+        return Ok(None);
+    }
+    Ok(Some(user_id))
 }
 
 fn log_sync_activity(
@@ -2018,6 +2021,58 @@ mod tests {
             Some(user_id),
             "binding the account makes the assignee eligible"
         );
+    }
+
+    #[test]
+    fn synced_assignees_must_belong_to_the_responsible_team() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, github_login)
+             VALUES ('teammate', 'x', '队友', 'editor', 'teammate-gh')",
+            [],
+        )
+        .unwrap();
+        let teammate_id = conn.last_insert_rowid();
+        add_project_member(&conn, plan.project_id, teammate_id);
+        conn.execute(
+            "UPDATE project_members SET responsible = 1
+             WHERE project_id = ?1 AND user_id = ?2",
+            params![plan.project_id, teammate_id],
+        )
+        .unwrap();
+
+        // The admin owns the project and has a bound account, but is not on the team.
+        let admin_issue = sample_issue(45, "2026-11-01T00:00:00Z");
+        assert!(admin_issue["assignees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|assignee| assignee["login"] == "kevinzjpeng"));
+        upsert_issue(&conn, &plan, &issue(admin_issue)).unwrap();
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 45",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            assigned, None,
+            "a bound account outside the responsible team must not receive the issue"
+        );
+
+        let mut teammate_issue = sample_issue(46, "2026-11-01T00:00:00Z");
+        teammate_issue["assignees"] = json!([{ "login": "teammate-gh" }]);
+        upsert_issue(&conn, &plan, &issue(teammate_issue)).unwrap();
+        let assigned: Option<i64> = conn
+            .query_row(
+                "SELECT assignee_id FROM tasks WHERE github_issue_number = 46",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assigned, Some(teammate_id));
     }
 
     #[test]

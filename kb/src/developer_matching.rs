@@ -236,15 +236,28 @@ pub fn generate_for_report(
         .map(|profile| (profile.user_id, profile))
         .collect::<HashMap<_, _>>();
     let mut members: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut responsible_members: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut member_statement = conn
-        .prepare("SELECT project_id,user_id FROM project_members ORDER BY user_id")
+        .prepare("SELECT project_id,user_id,responsible FROM project_members ORDER BY user_id")
         .map_err(|_| "读取项目成员失败".to_string())?;
     let member_rows = member_statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })
         .map_err(|_| "读取项目成员失败".to_string())?;
     for row in member_rows {
-        let (project_id, user_id) = row.map_err(|_| "读取项目成员失败".to_string())?;
+        let (project_id, user_id, responsible) = row.map_err(|_| "读取项目成员失败".to_string())?;
         members.entry(project_id).or_default().push(user_id);
+        if responsible {
+            responsible_members
+                .entry(project_id)
+                .or_default()
+                .insert(user_id);
+        }
     }
 
     let mut history: HashMap<(i64, i64), i64> = HashMap::new();
@@ -311,6 +324,7 @@ pub fn generate_for_report(
             is_github_issue,
         ) = row.map_err(|_| "读取派单 Issue 失败".to_string())?;
         let issue_text = format!("{} {} {}", title, description, repo_name);
+        let team = responsible_members.get(&project_id);
         let mut candidates = Vec::new();
         for user_id in members.get(&project_id).into_iter().flatten() {
             if Some(*user_id) == assignee_id {
@@ -320,6 +334,9 @@ pub fn generate_for_report(
                 continue;
             };
             if is_github_issue && !has_github_binding(profile) {
+                continue;
+            }
+            if is_github_issue && team.is_some_and(|team| !team.contains(user_id)) {
                 continue;
             }
             let (skill, matched_skills) = skill_fit(&profile.skills, &issue_text);
@@ -428,7 +445,25 @@ pub fn suggestions_for_report(
              JOIN tasks t ON t.id=s.task_id
              JOIN users u ON u.id=s.user_id
              WHERE a.report_id=?1
-               AND (t.github_issue_url IS NULL OR COALESCE(TRIM(u.github_login), '') <> '')
+               AND (
+                    t.github_issue_url IS NULL
+                    OR (
+                        COALESCE(TRIM(u.github_login), '') <> ''
+                        AND (
+                            NOT EXISTS (
+                                SELECT 1 FROM project_members pm_team
+                                WHERE pm_team.project_id = t.project_id
+                                  AND pm_team.responsible = 1
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM project_members pm_resp
+                                WHERE pm_resp.project_id = t.project_id
+                                  AND pm_resp.user_id = s.user_id
+                                  AND pm_resp.responsible = 1
+                            )
+                        )
+                    )
+               )
              ORDER BY a.score DESC,s.rank,s.id",
         )
         .map_err(|_| "读取派单建议失败".to_string())?;
@@ -511,13 +546,25 @@ pub fn suggest_for_task(
         .map(|profile| (profile.user_id, profile))
         .collect::<HashMap<_, _>>();
 
-    let members: Vec<i64> = conn
-        .prepare("SELECT user_id FROM project_members WHERE project_id=?1 ORDER BY user_id")
+    let mut members: Vec<i64> = Vec::new();
+    let mut responsible_members: HashSet<i64> = HashSet::new();
+    let member_rows = conn
+        .prepare(
+            "SELECT user_id,responsible FROM project_members WHERE project_id=?1 ORDER BY user_id",
+        )
         .map_err(|_| "读取项目成员失败".to_string())?
-        .query_map([project_id], |row| row.get::<_, i64>(0))
+        .query_map([project_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
+        })
         .map_err(|_| "读取项目成员失败".to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "读取项目成员失败".to_string())?;
+    for (user_id, responsible) in member_rows {
+        members.push(user_id);
+        if responsible {
+            responsible_members.insert(user_id);
+        }
+    }
 
     let mut history: HashMap<i64, i64> = HashMap::new();
     if repo_id > 0 {
@@ -551,6 +598,12 @@ pub fn suggest_for_task(
             continue;
         };
         if is_github_issue && !has_github_binding(profile) {
+            continue;
+        }
+        if is_github_issue
+            && !responsible_members.is_empty()
+            && !responsible_members.contains(&user_id)
+        {
             continue;
         }
         let (skill, matched_skills) = skill_fit(&profile.skills, &issue_text);
@@ -819,6 +872,33 @@ mod tests {
                 .iter()
                 .any(|candidate| candidate.user_id == dave),
             "a task that is not a GitHub issue may still go to an unbound member"
+        );
+
+        // Configuring a responsible team narrows issue candidates to that team.
+        conn.execute(
+            "UPDATE project_members SET responsible=1 WHERE project_id=?1 AND user_id=?2",
+            params![project_id, alice],
+        )
+        .unwrap();
+        let created = generate_for_report(&conn, report_id, 4, 3).unwrap();
+        assert_eq!(created, 1);
+        let suggestions = suggestions_for_report(&conn, report_id).unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].user_id, alice);
+        let issue_candidates = suggest_for_task(&conn, task_id, 4, 3).unwrap();
+        assert!(!issue_candidates.is_empty());
+        assert!(
+            issue_candidates
+                .iter()
+                .all(|candidate| candidate.user_id == alice),
+            "issue candidates must stay inside the responsible team"
+        );
+        let local_candidates = suggest_for_task(&conn, local_task_id, 4, 3).unwrap();
+        assert!(
+            local_candidates
+                .iter()
+                .any(|candidate| candidate.user_id == bob),
+            "local tasks still consider every project member"
         );
     }
 }

@@ -2,8 +2,8 @@ use crate::developer_matching::SuggestionView;
 use crate::issue_intelligence::AnalysisView;
 use crate::tasks::{
     build_project_access, classification_fingerprint, get_task, log_activity,
-    validate_assignee_is_project_member, validate_github_assignee_binding, ProjectAction,
-    TaskPriority, TaskStatus,
+    validate_assignee_is_project_member, validate_github_assignee_binding,
+    validate_github_assignee_team, ProjectAction, TaskPriority, TaskStatus,
 };
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -653,6 +653,13 @@ pub fn decide_assignment(
             validate_assignee_is_project_member(conn, project_id, selected)?;
             validate_github_assignee_binding(
                 conn,
+                github_url.as_deref(),
+                current_assignee,
+                selected,
+            )?;
+            validate_github_assignee_team(
+                conn,
+                project_id,
                 github_url.as_deref(),
                 current_assignee,
                 selected,

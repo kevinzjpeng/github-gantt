@@ -5901,6 +5901,12 @@ struct ProjectMemberRemoveForm {
     csrf_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProjectMemberResponsibleForm {
+    csrf_token: String,
+    responsible: String,
+}
+
 #[derive(Template)]
 #[template(path = "tasks/tasks.html")]
 struct TasksTemplate {
@@ -5959,6 +5965,7 @@ struct ProjectDetailTemplate {
     activities: Vec<tasks::ProjectActivity>,
     can_manage_members: bool,
     can_create_task: bool,
+    responsible_count: usize,
     repos: Vec<github::WatchedRepo>,
     runs: Vec<github::SyncRun>,
     notice: Option<String>,
@@ -6256,6 +6263,7 @@ async fn project_detail_page(
         _ => return Redirect::to("/projects").into_response(),
     };
     let members = tasks::list_project_members(&db, project_id).unwrap_or_default();
+    let responsible_count = members.iter().filter(|member| member.responsible).count();
     let users = tasks::list_user_options(&db).unwrap_or_default();
     let task_list =
         tasks::list_project_tasks(&db, project_id, user.id, is_admin).unwrap_or_default();
@@ -6286,6 +6294,7 @@ async fn project_detail_page(
             activities,
             can_manage_members: access.can(tasks::ProjectAction::ManageMembers),
             can_create_task: access.can(tasks::ProjectAction::CreateTask),
+            responsible_count,
             repos,
             runs,
             notice: decoded_notice(query.notice.as_deref()),
@@ -6389,7 +6398,14 @@ async fn task_detail_page(
             current_user,
             assignee_name,
             project_name,
-            assignees: tasks::list_user_options(&db).unwrap_or_default(),
+            assignees: tasks::assignee_options_for_task(
+                &db,
+                task.project_id,
+                task.github_url.as_deref(),
+                task.assignee_id,
+                tasks::list_user_options(&db).unwrap_or_default(),
+            )
+            .unwrap_or_default(),
             comments: tasks::list_comments(&db, task_id).unwrap_or_default(),
             activities: tasks::list_activities(&db, task_id).unwrap_or_default(),
             can_change_status: tasks::can_update_task_status(&access, task.assignee_id),
@@ -7195,6 +7211,35 @@ async fn project_member_remove(
     match tasks::remove_project_member(&db, project_id, user_id) {
         Ok(_) => Redirect::to(&format!("/projects/{}", project_id)).into_response(),
         Err(_) => redirect_to_error(&format!("/projects/{}", project_id), "last_owner"),
+    }
+}
+
+async fn project_member_responsible(
+    jar: CookieJar,
+    Path((project_id, user_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+    Form(form): Form<ProjectMemberResponsibleForm>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error(&format!("/projects/{}", project_id), "csrf");
+    }
+
+    let access =
+        tasks::build_project_access(&db, user.id, project_id, user_is_admin(&user)).unwrap();
+    if !access.can(tasks::ProjectAction::ManageMembers) {
+        return redirect_to_error(&format!("/projects/{}", project_id), "permission");
+    }
+
+    let responsible = form.responsible.trim() == "1";
+    match tasks::set_project_member_responsible(&db, project_id, user_id, responsible) {
+        Ok(_) => Redirect::to(&format!("/projects/{}", project_id)).into_response(),
+        Err(_) => redirect_to_error(&format!("/projects/{}", project_id), "member_failed"),
     }
 }
 
@@ -8235,6 +8280,10 @@ async fn main() {
         .route("/projects/:id", get(project_detail_page))
         .route("/projects/:id/members/add", post(project_member_add))
         .route("/projects/:id/members/:user_id/remove", post(project_member_remove))
+        .route(
+            "/projects/:id/members/:user_id/responsible",
+            post(project_member_responsible),
+        )
         .route("/projects/:id/github/sync", post(project_github_sync))
         .route("/projects/:id/archive", post(project_archive))
         .route("/projects/:id/unarchive", post(project_unarchive))
