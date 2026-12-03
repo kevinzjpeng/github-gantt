@@ -179,13 +179,14 @@ fn valid_part(part: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
 }
 
-/// All tracked files at HEAD with their blob sizes, straight from the local
-/// object database (no network, includes assets skipped by the checkout).
-pub fn list_files(dir: &Path) -> Result<(Vec<(String, u64)>, bool), String> {
+/// All tracked files at HEAD, straight from the local tree objects. No `-l`
+/// here: asking for blob sizes would make the promisor fetch every blob.
+/// The listing includes assets that the sparse checkout skipped.
+pub fn list_files(dir: &Path) -> Result<(Vec<String>, bool), String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["ls-tree", "-r", "-l", "-z", "HEAD"])
+        .args(["ls-tree", "-r", "-z", "HEAD"])
         .output()
         .map_err(|error| format!("无法读取本地代码副本：{}", error))?;
     if !output.status.success() {
@@ -207,7 +208,6 @@ pub fn list_files(dir: &Path) -> Result<(Vec<(String, u64)>, bool), String> {
         let mut fields = meta.split_whitespace();
         let _mode = fields.next();
         let kind = fields.next().unwrap_or("");
-        let _oid = fields.next();
         if kind != "blob" || path.is_empty() {
             continue;
         }
@@ -215,11 +215,7 @@ pub fn list_files(dir: &Path) -> Result<(Vec<(String, u64)>, bool), String> {
             truncated = true;
             break;
         }
-        let size = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        entries.push((path.to_string(), size));
+        entries.push(path.to_string());
     }
     Ok((entries, truncated))
 }
@@ -580,10 +576,8 @@ mod tests {
 
         let (entries, truncated) = list_files(&repo).unwrap();
         assert!(!truncated);
-        assert!(entries
-            .iter()
-            .any(|(path, size)| path == "docs/shot.png" && *size == 16));
-        assert!(entries.iter().any(|(path, _)| path == "src/main.rs"));
+        assert!(entries.iter().any(|path| path == "docs/shot.png"));
+        assert!(entries.iter().any(|path| path == "src/main.rs"));
 
         assert!(read_file(&repo, "src/main.rs").unwrap().contains("needle"));
         let error = read_file(&repo, "docs/shot.png").unwrap_err();

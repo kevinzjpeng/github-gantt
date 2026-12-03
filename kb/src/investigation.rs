@@ -554,8 +554,9 @@ async fn execute_tool(
         "list_tree" => {
             let (entries, truncated) = repo_cache::list_files(repo_dir)?;
             let mut text = String::new();
-            for (path, size) in &entries {
-                text.push_str(&format!("{} ({})\n", path, size));
+            for path in &entries {
+                text.push_str(path);
+                text.push('\n');
             }
             if truncated || text.is_empty() {
                 text.push_str("\n[文件列表可能不完整]");
