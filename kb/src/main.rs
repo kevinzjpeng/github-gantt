@@ -5818,6 +5818,7 @@ struct TaskListQuery {
     unfinished: Option<String>,
     unassigned: Option<String>,
     source: Option<String>,
+    mine: Option<String>,
     filter_applied: Option<String>,
     view: Option<String>,
     month: Option<String>,
@@ -6105,7 +6106,12 @@ async fn tasks_page(
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let is_admin = user_is_admin(&user);
     let project_id = optional_id_to_i64(query.project_id.clone()).unwrap_or_default();
-    let assignee_id = optional_id_to_i64(query.assignee_id.clone()).unwrap_or_default();
+    let mine = query.mine.as_deref() == Some("1");
+    let assignee_id = if mine {
+        Some(user.id)
+    } else {
+        optional_id_to_i64(query.assignee_id.clone()).unwrap_or_default()
+    };
     let unfinished =
         unfinished_filter_enabled(query.unfinished.as_deref(), query.filter_applied.as_deref());
     let filters = tasks::TaskFilters {
@@ -6118,6 +6124,7 @@ async fn tasks_page(
         unfinished,
         unassigned: query.unassigned.as_deref() == Some("1"),
         source: query.source.unwrap_or_default(),
+        mine,
     };
 
     let task_list = tasks::list_tasks(&db, &filters, user.id, is_admin).unwrap_or_default();
@@ -6139,7 +6146,11 @@ async fn tasks_page(
     let projects = tasks::list_project_options(&db, user.id, is_admin).unwrap_or_default();
     let assignees = tasks::list_user_options(&db).unwrap_or_default();
     let project_filter = query.project_id.unwrap_or_default();
-    let assignee_filter = query.assignee_id.unwrap_or_default();
+    let assignee_filter = if mine {
+        user.id.to_string()
+    } else {
+        query.assignee_id.unwrap_or_default()
+    };
     let error = task_error_message(query.error.as_deref());
     let view = query.view.unwrap_or_else(|| "list".to_string());
     let requested_month = query

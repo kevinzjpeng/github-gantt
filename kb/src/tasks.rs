@@ -524,6 +524,7 @@ pub struct TaskView {
     pub priority: TaskPriority,
     pub assignee_id: Option<i64>,
     pub assignee_name: String,
+    pub assignee_avatar_url: Option<String>,
     pub due_date: Option<String>,
     pub overdue: bool,
     pub can_update: bool,
@@ -554,6 +555,7 @@ pub struct TaskFilters {
     pub unfinished: bool,
     pub unassigned: bool,
     pub source: String,
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -633,6 +635,7 @@ pub struct UserOption {
     pub display_name: String,
     pub username: String,
     pub github_login: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1025,7 +1028,7 @@ pub fn list_tasks(
                           AND pm_editor.user_id = :user_id
                           AND pm_editor.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_edit,
-                    t.github_issue_url
+                    t.github_issue_url, u.avatar_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id
@@ -1096,6 +1099,7 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         priority,
         assignee_id: row.get(6)?,
         assignee_name: row.get(7)?,
+        assignee_avatar_url: row.get(12)?,
         overdue: due_date
             .as_deref()
             .map(|date| date < today.as_str())
@@ -1130,7 +1134,7 @@ pub fn list_project_tasks(
                           AND pm_editor.user_id = ?2
                           AND pm_editor.role = 'owner'
                     ) THEN 1 ELSE 0 END AS can_edit,
-                    t.github_issue_url
+                    t.github_issue_url, u.avatar_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              LEFT JOIN users u ON u.id = t.assignee_id
@@ -1383,7 +1387,7 @@ pub fn project_option(conn: &Connection, project_id: i64) -> Result<Option<Proje
 pub fn list_user_options(conn: &Connection) -> Result<Vec<UserOption>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT id, display_name, username, github_login
+            "SELECT id, display_name, username, github_login, avatar_url
              FROM users ORDER BY display_name, username",
         )
         .map_err(|error| format!("Failed to prepare user options: {}", error))?;
@@ -1394,7 +1398,11 @@ pub fn list_user_options(conn: &Connection) -> Result<Vec<UserOption>, String> {
                 id: row.get(0)?,
                 display_name: row.get(1)?,
                 username: row.get(2)?,
-                github_login: row.get(3)?,
+                github_login: row
+                    .get::<_, Option<String>>(3)?
+                    .map(|login| login.trim().to_string())
+                    .filter(|login| !login.is_empty()),
+                avatar_url: row.get(4)?,
             })
         })
         .map_err(|error| format!("Failed to query user options: {}", error))?;
@@ -2311,6 +2319,25 @@ mod tests {
         assert_eq!(
             project_member_role(&conn, first, feishu_b).unwrap(),
             Some(ProjectMemberRole::Member)
+        );
+    }
+
+    #[test]
+    fn user_options_treat_blank_github_login_as_unbound_and_keep_avatar() {
+        let conn = initialized_conn();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, github_login, avatar_url)
+             VALUES ('blank', 'x', 'Blank', 'user', '   ', 'https://example.com/a.png')",
+            [],
+        )
+        .unwrap();
+
+        let users = list_user_options(&conn).unwrap();
+        let blank = users.iter().find(|user| user.username == "blank").unwrap();
+        assert_eq!(blank.github_login, None);
+        assert_eq!(
+            blank.avatar_url.as_deref(),
+            Some("https://example.com/a.png")
         );
     }
 }

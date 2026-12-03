@@ -34,12 +34,12 @@
                     <form method="get" action="/tasks" class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-3">
                         <input type="hidden" name="filter_applied" value="1">
                         <label class="text-sm"><span class="block text-gray-700 mb-1">项目</span><select name="project_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for project in projects %}<option value="{{ project.id }}"{% if project_filter == project.id.to_string() %} selected{% endif %}>{{ project.name }}</option>{% endfor %}</select></label>
-                        <label class="text-sm"><span class="block text-gray-700 mb-1">负责人</span><select name="assignee_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for user in assignees %}<option value="{{ user.id }}"{% if assignee_filter == user.id.to_string() %} selected{% endif %}>{{ user.display_name }}</option>{% endfor %}</select></label>
+                        <label class="text-sm"><span class="block text-gray-700 mb-1">负责人</span><select id="assignee-filter" name="assignee_id" class="w-full border-gray-300 rounded-md"><option value="">全部</option>{% for user in assignees %}<option value="{{ user.id }}"{% if assignee_filter == user.id.to_string() %} selected{% endif %}>{{ user.display_name }}</option>{% endfor %}</select></label>
                         <label class="text-sm"><span class="block text-gray-700 mb-1">状态</span><select name="status" class="w-full border-gray-300 rounded-md"><option value="">全部</option><option value="todo"{% if filters.status == "todo" %} selected{% endif %}>待办</option><option value="in_progress"{% if filters.status == "in_progress" %} selected{% endif %}>进行中</option><option value="in_review"{% if filters.status == "in_review" %} selected{% endif %}>待验收</option><option value="done"{% if filters.status == "done" %} selected{% endif %}>已完成</option><option value="cancelled"{% if filters.status == "cancelled" %} selected{% endif %}>已取消</option></select></label>
                         <label class="text-sm"><span class="block text-gray-700 mb-1">优先级</span><select name="priority" class="w-full border-gray-300 rounded-md"><option value="">全部</option><option value="low"{% if filters.priority == "low" %} selected{% endif %}>低</option><option value="medium"{% if filters.priority == "medium" %} selected{% endif %}>中</option><option value="high"{% if filters.priority == "high" %} selected{% endif %}>高</option><option value="urgent"{% if filters.priority == "urgent" %} selected{% endif %}>紧急</option></select></label>
                         <label class="text-sm"><span class="block text-gray-700 mb-1">关键词</span><input type="search" name="q" value="{{ filters.keyword }}" class="w-full border-gray-300 rounded-md"></label>
                         <label class="text-sm"><span class="block text-gray-700 mb-1">来源</span><select name="source" class="w-full border-gray-300 rounded-md"><option value="">全部来源</option><option value="github"{% if filters.source == "github" %} selected{% endif %}>GitHub Issue</option></select></label>
-                        <div class="text-sm"><span class="block text-gray-700 mb-1">范围</span><div class="flex flex-wrap gap-x-4 gap-y-1"><label class="inline-flex items-center gap-2"><input type="checkbox" name="overdue" value="1"{% if filters.overdue %} checked{% endif %}><span>仅逾期</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unfinished" value="1"{% if filters.unfinished %} checked{% endif %}><span>仅未完成</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unassigned" value="1"{% if filters.unassigned %} checked{% endif %}><span>仅未分配</span></label></div></div>
+                        <div class="text-sm"><span class="block text-gray-700 mb-1">范围</span><div class="flex flex-wrap gap-x-4 gap-y-1"><label class="inline-flex items-center gap-2"><input type="checkbox" id="mine-filter" name="mine" value="1"{% if filters.mine %} checked{% endif %}><span>只看我的</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="overdue" value="1"{% if filters.overdue %} checked{% endif %}><span>仅逾期</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unfinished" value="1"{% if filters.unfinished %} checked{% endif %}><span>仅未完成</span></label><label class="inline-flex items-center gap-2"><input type="checkbox" name="unassigned" value="1"{% if filters.unassigned %} checked{% endif %}><span>仅未分配</span></label></div></div>
                         <div class="md:col-span-3 lg:col-span-7 flex gap-2"><button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md">筛选</button><a href="/tasks" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-md">重置</a></div>
                     </form>
                     </div>
@@ -51,7 +51,8 @@
                                      params.get('status') || params.get('priority') ||
                                      params.get('q') || params.get('source') ||
                                      params.get('project_id') || params.get('assignee_id') ||
-                                     params.get('overdue') || params.get('unassigned');
+                                     params.get('overdue') || params.get('unassigned') ||
+                                     params.get('mine') === '1';
                     if (hasFilters) {
                         document.getElementById('filter-form').classList.remove('hidden');
                     }
@@ -74,6 +75,9 @@
                             summary.push(labels[key][val]);
                         }
                     });
+                    if (params.get('mine') === '1') {
+                        summary.push('只看我的');
+                    }
                     if (params.get('q')) {
                         summary.push('关键词: ' + params.get('q'));
                     }
@@ -105,10 +109,13 @@
                             <td class="px-4 py-3 text-sm text-gray-600 align-top">{{ task.project_name }}</td>
                             {% if task.can_edit %}
                             <td class="px-4 py-3 align-top">
-                                <select form="quick-{{ task.id }}" name="assignee_id" class="border border-gray-300 rounded text-sm p-1 bg-white"{% if task.github_url.is_some() %} title="GitHub issue 只能指派给已绑定 GitHub 账号的成员"{% endif %}>
-                                    <option value="">未分配</option>
-                                    {% for assignee in assignees %}{% if task.github_url.is_none() || assignee.github_login.is_some() || task.assignee_id_value() == assignee.id.to_string() %}<option value="{{ assignee.id }}"{% if task.assignee_id_value() == assignee.id.to_string() %} selected{% endif %}>{{ assignee.display_name }}{% if task.github_url.is_some() && assignee.github_login.is_none() %}（未绑定 GitHub）{% endif %}</option>{% endif %}{% endfor %}
-                                </select>
+                                <div class="flex items-center gap-2">
+                                    <span data-assignee-avatar class="shrink-0" style="flex:0 0 auto">{% if let Some(avatar) = task.assignee_avatar_url %}<img src="{{ avatar }}" alt="{{ task.assignee_name }}" class="w-6 h-6 rounded-full object-cover">{% else %}{% if task.assignee_id.is_some() %}<span class="w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-[10px] font-semibold">{{ task.assignee_name.chars().next().unwrap_or('?') }}</span>{% endif %}{% endif %}</span>
+                                    <select form="quick-{{ task.id }}" name="assignee_id" data-assignee-select class="border border-gray-300 rounded text-sm p-1 bg-white"{% if task.github_url.is_some() %} title="GitHub issue 只能指派给已绑定 GitHub 账号的成员"{% endif %}>
+                                        <option value="" data-name="未分配">未分配</option>
+                                        {% for assignee in assignees %}{% if task.github_url.is_none() || assignee.github_login.is_some() || task.assignee_id_value() == assignee.id.to_string() %}<option value="{{ assignee.id }}" data-name="{{ assignee.display_name }}"{% if let Some(avatar) = assignee.avatar_url %} data-avatar="{{ avatar }}"{% endif %}{% if task.assignee_id_value() == assignee.id.to_string() %} selected{% endif %}>{{ assignee.display_name }}{% if task.github_url.is_some() && assignee.github_login.is_none() %}（未绑定 GitHub）{% endif %}</option>{% endif %}{% endfor %}
+                                    </select>
+                                </div>
                             </td>
                             <td class="px-4 py-3 align-top">
                                 <select form="quick-{{ task.id }}" name="status" class="border border-gray-300 rounded text-sm p-1 bg-white">
@@ -135,7 +142,7 @@
                                 </form>
                             </td>
                             {% else %}
-                            <td class="px-4 py-3 text-sm text-gray-700 align-top">{{ task.assignee_name }}</td>
+                            <td class="px-4 py-3 text-sm text-gray-700 align-top">{% if let Some(avatar) = task.assignee_avatar_url %}<span class="inline-flex items-center gap-2"><img src="{{ avatar }}" alt="{{ task.assignee_name }}" class="w-6 h-6 rounded-full object-cover" style="flex:0 0 auto"><span>{{ task.assignee_name }}</span></span>{% else if task.assignee_id.is_some() %}<span class="inline-flex items-center gap-2"><span class="w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-[10px] font-semibold" style="flex:0 0 auto">{{ task.assignee_name.chars().next().unwrap_or('?') }}</span><span>{{ task.assignee_name }}</span></span>{% else %}<span class="text-gray-400">未分配</span>{% endif %}</td>
                             <td class="px-4 py-3 text-sm align-top">
                                 {% if task.can_update %}
                                 <form action="/tasks/{{ task.id }}/quick-update" method="post">
@@ -166,6 +173,46 @@
 
 
     
+    <script>
+    (function () {
+        function renderAvatar(slot, option) {
+            slot.textContent = '';
+            if (!option || !option.value) { return; }
+            var name = option.getAttribute('data-name') || '';
+            var url = option.getAttribute('data-avatar') || '';
+            if (url) {
+                var img = document.createElement('img');
+                img.src = url;
+                img.alt = name;
+                img.className = 'w-6 h-6 rounded-full object-cover';
+                slot.appendChild(img);
+                return;
+            }
+            var badge = document.createElement('span');
+            badge.className = 'w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-[10px] font-semibold';
+            badge.textContent = name ? name.charAt(0) : '?';
+            slot.appendChild(badge);
+        }
+        document.querySelectorAll('select[data-assignee-select]').forEach(function (select) {
+            select.addEventListener('change', function () {
+                var cell = select.closest('td');
+                var slot = cell ? cell.querySelector('[data-assignee-avatar]') : null;
+                if (slot) { renderAvatar(slot, select.options[select.selectedIndex]); }
+            });
+        });
+        var mine = document.getElementById('mine-filter');
+        var assigneeFilter = document.getElementById('assignee-filter');
+        function syncMine() {
+            if (!mine || !assigneeFilter) { return; }
+            assigneeFilter.disabled = mine.checked;
+            assigneeFilter.classList.toggle('opacity-50', mine.checked);
+        }
+        if (mine) {
+            mine.addEventListener('change', syncMine);
+            syncMine();
+        }
+    })();
+    </script>
 </body>
 </html>
 </html>
