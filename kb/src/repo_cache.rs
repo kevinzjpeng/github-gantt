@@ -314,7 +314,7 @@ pub async fn search_code(dir: &Path, query: &str) -> Result<(Vec<SearchHit>, boo
         return Err("搜索关键词不能包含换行".to_string());
     }
     let outcome = git_output(
-        &["grep", "-n", "-I", "-i", "-F", "-m", "2", "-e", query],
+        &["grep", "-n", "-I", "-i", "-F", "-e", query],
         Some(dir),
         RESET_TIMEOUT_SECS,
         None,
@@ -332,16 +332,24 @@ pub async fn search_code(dir: &Path, query: &str) -> Result<(Vec<SearchHit>, boo
     }
     let mut hits = Vec::new();
     let mut more = false;
+    // Host git 2.34 has no `grep -m`, so cap two matches per file here.
+    let mut per_file: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for line in outcome.stdout.lines() {
         let mut parts = line.splitn(3, ':');
         let (Some(path), Some(number), Some(text)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
+        let seen = per_file.entry(path).or_insert(0);
+        if *seen >= 2 {
+            more = true;
+            continue;
+        }
         if hits.len() >= MAX_SEARCH_RESULTS {
             more = true;
             break;
         }
+        *seen += 1;
         hits.push(SearchHit {
             path: path.to_string(),
             line: number.to_string(),
