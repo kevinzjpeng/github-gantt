@@ -42,6 +42,54 @@
     <button class="px-4 py-2 bg-slate-800 text-white rounded">保存参数</button></form>
     <p class="text-xs text-slate-500 mt-3">画像 AI 分析会通过已启用的 GitHub 连接器读取成员公开活动（资料、参与仓库、语言、最近提交与合并 PR），再交给所选 AI 供应商生成技能与备注草稿。分析请求次数上限为 1 次资料 + 1 次仓库列表 + 每仓库 2 次 + 1 次 PR 搜索；「自动写入」会直接合并技能并替换备注。</p></details>
     {% endif %}{% endif %}
+    {% if let Some(user) = current_user %}{% if user.role == "admin" %}
+    <section class="bg-white rounded-lg shadow p-5 space-y-5">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+            <div class="flex-1 min-w-0">
+                <h2 class="text-lg font-semibold">AI 打标</h2>
+                <p class="text-sm text-slate-600 mt-1">为未完成的 GitHub Issue 按「类型 + 平台」打标签，只写入知识库，不修改 GitHub；结果可在任务详情页人工修正，手工标签在全部重打时保留。</p>
+                {% if label_running %}<div class="mt-2 rounded bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 text-sm">正在后台打标：完成 <b id="label-done">{{ label_state.done }}</b> / <b id="label-total">{{ label_state.total }}</b>，错误 <b id="label-errors">{{ label_state.errors }}</b>；关闭页面不影响运行，完成后本页自动刷新。</div>
+                {% else if !label_state.finished_at.is_empty() %}<p class="mt-2 text-xs text-slate-500">上次运行：{{ label_state.started_at }} → {{ label_state.finished_at }} · {% if label_state.mode == "all" %}全部重打{% else %}仅补未打标{% endif %} · {{ label_state.message }}</p>{% endif %}
+                {% if !label_ai_ready %}<p class="mt-2 text-xs text-red-600">当前没有可用的 AI 供应商，请先在「供应商设置」中启用。</p>{% endif %}
+            </div>
+            <div class="flex flex-col gap-2">
+                <form action="/tasks/labels/run" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="mode" value="missing"><button {% if label_running || !label_ai_ready %}disabled class="px-4 py-2 bg-slate-300 text-slate-600 rounded whitespace-nowrap cursor-not-allowed"{% else %}class="px-4 py-2 bg-indigo-600 text-white rounded whitespace-nowrap"{% endif %}>为未打标 issue 打标</button></form>
+                <form action="/tasks/labels/run" method="post" onsubmit="return confirm('全部重打会替换 AI 标签（手工标签保留），继续？')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="mode" value="all"><button {% if label_running || !label_ai_ready %}disabled class="px-4 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded whitespace-nowrap cursor-not-allowed"{% else %}class="px-4 py-2 bg-white text-slate-700 border border-slate-300 rounded whitespace-nowrap hover:bg-slate-50"{% endif %}>全部重打</button></form>
+            </div>
+        </div>
+        <form action="/tasks/labels/auto" method="post" class="flex items-center gap-2 text-sm border-t pt-4"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label class="inline-flex items-center gap-2"><input type="checkbox" name="enabled" value="1"{% if label_auto %} checked{% endif %} onchange="this.form.requestSubmit()"><span>新同步的未打标 issue 自动补标（后台检查，AI 失败后 10 分钟再试）</span></label></form>
+        <div class="border-t pt-4">
+            <h3 class="font-medium">标签库</h3>
+            <p class="text-xs text-slate-500 mt-1">重命名会立即更新所有已打标任务；删除会从所有任务移除该标签。</p>
+            <div class="mt-3 grid md:grid-cols-2 gap-5">
+                <div>
+                    <p class="text-xs uppercase text-slate-400 mb-2">类型</p>
+                    <div class="space-y-2">
+                        {% for label in labels %}{% if label.group_name == "type" %}
+                        <div class="flex items-center gap-2">
+                            <form action="/tasks/labels/library" method="post" class="flex items-center gap-2 flex-1"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="rename"><input type="hidden" name="label_id" value="{{ label.id }}"><input name="name" value="{{ label.name }}" maxlength="40" class="border rounded px-2 py-1 text-sm w-full max-w-[12rem]"><button class="px-2 py-1 bg-slate-100 rounded text-xs whitespace-nowrap">重命名</button></form>
+                            <form action="/tasks/labels/library" method="post" onsubmit="return confirm('删除该标签并从所有任务移除？')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="delete"><input type="hidden" name="label_id" value="{{ label.id }}"><button class="px-2 py-1 text-red-600 border border-red-200 rounded text-xs whitespace-nowrap">删除</button></form>
+                        </div>
+                        {% endif %}{% endfor %}
+                        <form action="/tasks/labels/library" method="post" class="flex items-center gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="add"><input type="hidden" name="group_name" value="type"><input name="name" placeholder="新增类型标签" maxlength="40" class="border rounded px-2 py-1 text-sm flex-1"><button class="px-2 py-1 bg-slate-800 text-white rounded text-xs whitespace-nowrap">添加</button></form>
+                    </div>
+                </div>
+                <div>
+                    <p class="text-xs uppercase text-slate-400 mb-2">平台</p>
+                    <div class="space-y-2">
+                        {% for label in labels %}{% if label.group_name == "platform" %}
+                        <div class="flex items-center gap-2">
+                            <form action="/tasks/labels/library" method="post" class="flex items-center gap-2 flex-1"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="rename"><input type="hidden" name="label_id" value="{{ label.id }}"><input name="name" value="{{ label.name }}" maxlength="40" class="border rounded px-2 py-1 text-sm w-full max-w-[12rem]"><button class="px-2 py-1 bg-slate-100 rounded text-xs whitespace-nowrap">重命名</button></form>
+                            <form action="/tasks/labels/library" method="post" onsubmit="return confirm('删除该标签并从所有任务移除？')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="delete"><input type="hidden" name="label_id" value="{{ label.id }}"><button class="px-2 py-1 text-red-600 border border-red-200 rounded text-xs whitespace-nowrap">删除</button></form>
+                        </div>
+                        {% endif %}{% endfor %}
+                        <form action="/tasks/labels/library" method="post" class="flex items-center gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="add"><input type="hidden" name="group_name" value="platform"><input name="name" placeholder="新增平台标签" maxlength="40" class="border rounded px-2 py-1 text-sm flex-1"><button class="px-2 py-1 bg-slate-800 text-white rounded text-xs whitespace-nowrap">添加</button></form>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+    {% endif %}{% endif %}
     <section class="bg-white rounded-lg shadow p-5">
         <h2 class="text-lg font-semibold mb-3">聚类与批量审查</h2>
         <div class="grid md:grid-cols-2 gap-3">{% for cluster in clusters %}<div class="border rounded p-4"><div class="flex justify-between gap-3"><span class="text-xs uppercase text-indigo-600">{{ cluster.kind }} · 规模 {{ cluster.score }}</span><span class="text-xs text-slate-500">任务 ID: {{ cluster.task_ids_json }}</span></div><h3 class="font-medium mt-1">{{ cluster.title }}</h3></div>{% endfor %}{% if clusters.is_empty() %}<p class="text-sm text-slate-500">暂无重复、过期或发布阻断分组。</p>{% endif %}</div>
@@ -162,6 +210,41 @@
       })
       .then(function (data) {
         if (data) apply(data);
+      })
+      .catch(function () {
+        window.setTimeout(poll, 8000);
+      });
+  }
+
+  window.setTimeout(poll, 4000);
+})();
+</script>
+{% endif %}
+{% if label_running %}
+<script>
+(function () {
+  function setText(id, value) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = value;
+  }
+
+  function poll() {
+    fetch('/tasks/labels/status', {headers: {'Accept': 'application/json'}})
+      .then(function (response) {
+        if (response.status === 401 || response.status === 403) return null;
+        if (!response.ok) throw new Error('status ' + response.status);
+        return response.json();
+      })
+      .then(function (data) {
+        if (!data) return;
+        if (!data.running) {
+          window.location.reload();
+          return;
+        }
+        setText('label-done', data.done);
+        setText('label-total', data.total);
+        setText('label-errors', data.errors);
+        window.setTimeout(poll, 4000);
       })
       .catch(function () {
         window.setTimeout(poll, 8000);

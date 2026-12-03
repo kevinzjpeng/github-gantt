@@ -612,6 +612,13 @@ pub struct TaskInput {
     pub due_date: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLabelChip {
+    pub id: i64,
+    pub name: String,
+    pub group_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskView {
     pub id: i64,
@@ -630,6 +637,7 @@ pub struct TaskView {
     pub github_url: Option<String>,
     pub live_tooltip: String,
     pub live_days: Option<i64>,
+    pub labels: Vec<TaskLabelChip>,
     pub github_assignee_ids: Vec<i64>,
 }
 
@@ -661,6 +669,7 @@ pub struct TaskFilters {
     pub unassigned: bool,
     pub source: String,
     pub mine: bool,
+    pub label_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1157,6 +1166,10 @@ pub fn list_tasks(
                AND (:unfinished = 0 OR t.status NOT IN ('done', 'cancelled'))
                AND (:unassigned = 0 OR t.assignee_id IS NULL)
                AND (:source != 'github' OR t.github_issue_url IS NOT NULL)
+               AND (:label_id IS NULL OR EXISTS (
+                       SELECT 1 FROM task_label_links tl
+                       WHERE tl.task_id = t.id AND tl.label_id = :label_id
+                   ))
              ORDER BY CASE t.priority
                         WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
                         WHEN 'medium' THEN 3 ELSE 4
@@ -1180,6 +1193,7 @@ pub fn list_tasks(
                 ":unfinished": filters.unfinished as i64,
                 ":unassigned": filters.unassigned as i64,
                 ":source": filters.source,
+                ":label_id": filters.label_id,
                 ":today": today
             },
             map_task_view,
@@ -1190,6 +1204,7 @@ pub fn list_tasks(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Failed to read tasks: {}", error))?;
     annotate_github_assignees(conn, &mut tasks)?;
+    annotate_task_labels(conn, &mut tasks)?;
     Ok(tasks)
 }
 
@@ -1239,6 +1254,7 @@ fn map_task_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskView> {
         github_url: row.get(11)?,
         live_tooltip,
         live_days,
+        labels: Vec::new(),
         github_assignee_ids: Vec::new(),
     })
 }
@@ -1340,6 +1356,46 @@ fn annotate_github_assignees(conn: &Connection, tasks: &mut [TaskView]) -> Resul
     Ok(())
 }
 
+/// Fills display chips for a whole list in one pass; label links are small and
+/// fetched in bulk rather than per task.
+fn annotate_task_labels(conn: &Connection, tasks: &mut [TaskView]) -> Result<(), String> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT tl.task_id, l.id, l.name, l.group_name
+             FROM task_label_links tl
+             JOIN task_labels l ON l.id = tl.label_id
+             ORDER BY l.sort_order, l.id",
+        )
+        .map_err(|error| format!("Failed to prepare task labels: {}", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                TaskLabelChip {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    group_name: row.get(3)?,
+                },
+            ))
+        })
+        .map_err(|error| format!("Failed to query task labels: {}", error))?;
+    let mut labels: HashMap<i64, Vec<TaskLabelChip>> = HashMap::new();
+    for row in rows {
+        let (task_id, chip) =
+            row.map_err(|error| format!("Failed to read task label: {}", error))?;
+        labels.entry(task_id).or_default().push(chip);
+    }
+    for task in tasks {
+        if let Some(chips) = labels.get(&task.id) {
+            task.labels = chips.clone();
+        }
+    }
+    Ok(())
+}
+
 pub fn assignee_options_for_task(
     conn: &Connection,
     project_id: i64,
@@ -1414,6 +1470,7 @@ pub fn list_project_tasks(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Failed to read project tasks: {}", error))?;
     annotate_github_assignees(conn, &mut tasks)?;
+    annotate_task_labels(conn, &mut tasks)?;
     Ok(tasks)
 }
 
@@ -2834,5 +2891,47 @@ mod tests {
             blank.avatar_url.as_deref(),
             Some("https://example.com/a.png")
         );
+    }
+
+    #[test]
+    fn task_list_filters_by_label_and_carries_chips() {
+        let conn = initialized_conn();
+        let project_id = insert_project(&conn, "label filter");
+        let owner_id = insert_user(&conn, "boss", "user");
+        add_project_member(&conn, project_id, owner_id, ProjectMemberRole::Owner).unwrap();
+        let labeled = insert_task(&conn, project_id, None);
+        let plain = insert_task(&conn, project_id, None);
+        let label_id: i64 = conn
+            .query_row(
+                "SELECT id FROM task_labels WHERE name = '软件问题'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO task_label_links (task_id, label_id, source) VALUES (?1, ?2, 'manual')",
+            params![labeled, label_id],
+        )
+        .unwrap();
+
+        let filters = TaskFilters {
+            label_id: Some(label_id),
+            ..TaskFilters::default()
+        };
+        let tasks = list_tasks(&conn, &filters, owner_id, false).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, labeled);
+        assert_eq!(tasks[0].labels.len(), 1);
+        assert_eq!(tasks[0].labels[0].name, "软件问题");
+        assert_eq!(tasks[0].labels[0].group_name, "type");
+
+        let all = list_tasks(&conn, &TaskFilters::default(), owner_id, false).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .find(|task| task.id == plain)
+            .unwrap()
+            .labels
+            .is_empty());
     }
 }

@@ -87,6 +87,36 @@
                         </form>
                     </div>{% endif %}
                 </div>
+                <div class="bg-white shadow rounded-lg p-5">
+                    <div class="flex items-center justify-between">
+                        <h3 class="font-semibold">标签</h3>
+                        {% if can_edit_fields %}<button type="button" onclick="document.getElementById('label-editor').classList.toggle('hidden')" class="px-3 py-1.5 text-sm border border-gray-300 rounded hover:bg-gray-50">编辑标签</button>{% endif %}
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 mt-2">
+                        {% for label in task_labels %}<span class="px-2 py-1 rounded text-xs font-medium {% if label.group_name == "type" %}bg-indigo-50 text-indigo-700{% else %}bg-teal-50 text-teal-700{% endif %}">{{ label.name }}</span>{% endfor %}
+                        {% if task_labels.is_empty() %}<span class="text-sm text-gray-400">未打标</span>{% endif %}
+                    </div>
+                    {% if can_edit_fields %}
+                    <div id="label-editor" class="hidden mt-4 pt-4 border-t">
+                        <form action="/tasks/{{ task.id }}/labels" method="post">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <div class="grid sm:grid-cols-2 gap-4">
+                                {% for group in label_groups %}
+                                <div>
+                                    <p class="text-sm text-gray-500 mb-2">{{ group.title }}</p>
+                                    <div class="flex flex-wrap gap-x-4 gap-y-2">
+                                        {% for choice in group.choices %}
+                                        <label class="inline-flex items-center gap-1.5 text-sm"><input type="checkbox" name="label_{{ choice.id }}" value="1"{% if choice.selected %} checked{% endif %}><span>{{ choice.name }}</span></label>
+                                        {% endfor %}
+                                    </div>
+                                </div>
+                                {% endfor %}
+                            </div>
+                            <button class="mt-4 px-4 py-2 bg-blue-600 text-white rounded text-sm hover:bg-blue-700">保存标签</button>
+                        </form>
+                    </div>
+                    {% endif %}
+                </div>
                 {% if can_edit_fields %}<div id="task-tabs" class="space-y-0"><div class="flex border-b border-slate-200 mb-4 -mt-1" role="tablist"><button type="button" role="tab" onclick="activateTaskTab('description')" data-tab="description" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">描述</button><button type="button" role="tab" onclick="activateTaskTab('analysis')" data-tab="analysis" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 分析结果</button><button type="button" role="tab" onclick="activateTaskTab('reply')" data-tab="reply" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">回复/开发计划</button><button type="button" role="tab" onclick="activateTaskTab('investigation')" data-tab="investigation" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">调研设置与历史</button></div>
                 <div id="tab-description-card" class="bg-white shadow rounded-lg p-5"><h4 class="font-medium mb-2">描述</h4><div id="description-rendered" class="prose prose-sm max-w-none bg-gray-50 rounded p-3 text-sm"></div><script type="text/plain" id="description-raw">{{ task.description }}</script></div>
                 <div id="tab-analysis" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">

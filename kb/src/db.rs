@@ -1,7 +1,25 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 17;
+const CURRENT_SCHEMA_VERSION: i64 = 18;
+
+/// Default label vocabulary seeded on first setup. Type labels classify the
+/// kind of issue; platform labels mark affected systems. Both groups are
+/// editable from the triage page afterwards.
+const DEFAULT_TASK_LABELS: [(&str, &str); 12] = [
+    ("type", "软件问题"),
+    ("type", "构建问题"),
+    ("type", "硬件问题"),
+    ("type", "文档"),
+    ("type", "需求建议"),
+    ("platform", "Linux"),
+    ("platform", "Windows"),
+    ("platform", "MacOS"),
+    ("platform", "安卓"),
+    ("platform", "iOS"),
+    ("platform", "iPadOS"),
+    ("platform", "Web"),
+];
 
 #[derive(Debug, PartialEq)]
 pub struct MigrationReport {
@@ -61,6 +79,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Project responsible team migration failed: {}", error))?,
             16 => ensure_task_github_created_schema(&transaction)
                 .map_err(|error| format!("Task GitHub created time migration failed: {}", error))?,
+            17 => ensure_task_label_schema(&transaction)
+                .map_err(|error| format!("Task label migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -717,6 +737,39 @@ fn ensure_project_responsible_team_schema(conn: &Connection) -> rusqlite::Result
 
 fn ensure_task_github_created_schema(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "tasks", "github_created_at", "DATETIME")
+}
+
+fn ensure_task_label_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_labels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_name TEXT NOT NULL CHECK(group_name IN ('type', 'platform')),
+            name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 40),
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (name)
+        );
+        CREATE TABLE IF NOT EXISTS task_label_links (
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            label_id INTEGER NOT NULL REFERENCES task_labels(id) ON DELETE CASCADE,
+            source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual', 'ai')),
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (task_id, label_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_label_links_label
+            ON task_label_links(label_id);",
+    )?;
+
+    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM task_labels", [], |row| row.get(0))?;
+    if existing == 0 {
+        for (index, (group, name)) in DEFAULT_TASK_LABELS.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO task_labels (group_name, name, sort_order) VALUES (?1, ?2, ?3)",
+                params![group, name, index as i64],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_feedback_schema(conn: &Connection) -> rusqlite::Result<()> {

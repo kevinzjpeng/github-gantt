@@ -6,6 +6,7 @@ mod feishu_report;
 mod github;
 mod investigation;
 mod issue_intelligence;
+mod labels;
 mod profile_analysis;
 mod tasks;
 mod triage;
@@ -35,6 +36,7 @@ struct AppState {
     feishu_config: FeishuConfig,
     triage_manual_running: Arc<std::sync::atomic::AtomicBool>,
     analysis_running: Arc<std::sync::atomic::AtomicBool>,
+    issue_label_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -3545,6 +3547,11 @@ struct IntelligenceTemplate {
     investigation_auto_enabled: bool,
     investigation_auto_schedule_time: String,
     providers: Vec<issue_intelligence::Provider>,
+    labels: Vec<labels::Label>,
+    label_state: labels::LabelRunState,
+    label_running: bool,
+    label_auto: bool,
+    label_ai_ready: bool,
     csrf_token: String,
     error: Option<String>,
     notice: Option<String>,
@@ -3895,6 +3902,13 @@ async fn intelligence_page(
     let investigation_auto_schedule_time =
         get_setting(&db, "investigation_auto_schedule_time")
             .unwrap_or_else(|| investigation::DEFAULT_AUTO_SCHEDULE_TIME.to_string());
+    let label_state = labels::load_state(&db);
+    let label_running = state
+        .issue_label_running
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let label_auto = labels::auto_enabled(&db);
+    let label_ai_ready = labels::ai_ready(&db);
+    let all_labels = labels::list_labels(&db).unwrap_or_default();
     Html(
         IntelligenceTemplate {
             current_user: Some(user),
@@ -3922,6 +3936,11 @@ async fn intelligence_page(
             investigation_auto_enabled,
             investigation_auto_schedule_time,
             providers,
+            labels: all_labels,
+            label_state,
+            label_running,
+            label_auto,
+            label_ai_ready,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
             error: task_error_message(query.error.as_deref()),
             notice: match query.notice.as_deref() {
@@ -3931,6 +3950,12 @@ async fn intelligence_page(
                 Some("analysis_running") => {
                     Some("全局分析已经在后台运行，请等待完成".to_string())
                 }
+                Some("label_started") => {
+                    Some("已开始后台 AI 打标，运行期间本页会自动刷新".to_string())
+                }
+                Some("label_running") => Some("打标任务已经在后台运行，请等待完成".to_string()),
+                Some("label_saved") => Some("标签库已更新".to_string()),
+                Some("label_auto_saved") => Some("自动补标设置已保存".to_string()),
                 other => decoded_notice(other),
             },
             analysis_running,
@@ -4115,6 +4140,156 @@ async fn intelligence_settings(
         return Redirect::to("/tasks/intelligence?error=invalid").into_response();
     }
     Redirect::to("/tasks/intelligence").into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelRunForm {
+    csrf_token: String,
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelLibraryForm {
+    csrf_token: String,
+    action: String,
+    label_id: Option<String>,
+    group_name: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelAutoForm {
+    csrf_token: String,
+    enabled: Option<String>,
+}
+
+async fn task_labels_update(
+    jar: CookieJar,
+    Path(task_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let current_user = get_current_user(&jar, &state);
+    let Some(user) = current_user else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let csrf_token = pairs
+        .iter()
+        .find(|(key, _)| key == "csrf_token")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    if !verify_csrf(&db, &jar, csrf_token) {
+        return redirect_to_error(&format!("/tasks/{}", task_id), "csrf");
+    }
+    let task = match tasks::get_task(&db, task_id) {
+        Ok(Some(task)) => task,
+        _ => return redirect_to_error("/tasks", "not_found"),
+    };
+    let access =
+        match tasks::build_project_access(&db, user.id, task.project_id, user_is_admin(&user)) {
+            Ok(access) => access,
+            Err(_) => return redirect_to_error("/tasks", "permission"),
+        };
+    let mut label_ids = Vec::new();
+    for (key, _) in &pairs {
+        let Some(raw) = key.strip_prefix("label_") else {
+            continue;
+        };
+        if let Ok(id) = raw.parse::<i64>() {
+            if !label_ids.contains(&id) {
+                label_ids.push(id);
+            }
+        }
+    }
+    match labels::set_task_labels(&db, task_id, &label_ids, &access) {
+        Ok(_) => redirect_to_notice(&format!("/tasks/{}", task_id), "标签已保存"),
+        Err(code) => redirect_to_error(&format!("/tasks/{}", task_id), &code),
+    }
+}
+
+async fn task_labels_run(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<LabelRunForm>,
+) -> Response {
+    if let Err(response) = admin_only(&jar, &state) {
+        return response;
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error("/tasks/intelligence", "csrf");
+    }
+    if !labels::ai_ready(&db) {
+        return redirect_to_error("/tasks/intelligence", "label_ai_unavailable");
+    }
+    let mode = match form.mode.as_deref() {
+        Some("all") => "all",
+        _ => "missing",
+    }
+    .to_string();
+    if state
+        .issue_label_running
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Redirect::to("/tasks/intelligence?notice=label_running").into_response();
+    }
+    let db = state.db.clone();
+    let running = state.issue_label_running.clone();
+    tokio::spawn(async move {
+        let summary = labels::run_batch(db, mode, running).await;
+        eprintln!("Issue labeling finished: {}", summary.message);
+    });
+    Redirect::to("/tasks/intelligence?notice=label_started").into_response()
+}
+
+async fn task_labels_status(jar: CookieJar, State(state): State<AppState>) -> Response {
+    if let Err(response) = admin_only(&jar, &state) {
+        return response;
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let running = state
+        .issue_label_running
+        .load(std::sync::atomic::Ordering::SeqCst);
+    Json(labels::status(&db, running)).into_response()
+}
+
+async fn task_labels_library(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<LabelLibraryForm>,
+) -> Response {
+    if let Err(response) = admin_only(&jar, &state) {
+        return response;
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error("/tasks/intelligence", "csrf");
+    }
+    let label_id = optional_id_to_i64(form.label_id).unwrap_or_default();
+    let group_name = form.group_name.unwrap_or_default();
+    let name = form.name.unwrap_or_default();
+    match labels::save_label(&db, form.action.trim(), label_id, &group_name, &name) {
+        Ok(_) => Redirect::to("/tasks/intelligence?notice=label_saved").into_response(),
+        Err(code) => redirect_to_error("/tasks/intelligence", &code),
+    }
+}
+
+async fn task_labels_auto(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<LabelAutoForm>,
+) -> Response {
+    if let Err(response) = admin_only(&jar, &state) {
+        return response;
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return redirect_to_error("/tasks/intelligence", "csrf");
+    }
+    let enabled = form.enabled.as_deref() == Some("1");
+    let _ = set_setting(&db, labels::AUTO_SETTING, if enabled { "1" } else { "0" });
+    Redirect::to("/tasks/intelligence?notice=label_auto_saved").into_response()
 }
 
 async fn intelligence_review(
@@ -5818,6 +5993,7 @@ struct TaskListQuery {
     unfinished: Option<String>,
     unassigned: Option<String>,
     source: Option<String>,
+    label: Option<String>,
     mine: Option<String>,
     filter_applied: Option<String>,
     view: Option<String>,
@@ -5915,9 +6091,11 @@ struct TasksTemplate {
     summary: tasks::TaskSummary,
     projects: Vec<tasks::ProjectOption>,
     assignees: Vec<tasks::UserOption>,
+    labels: Vec<labels::Label>,
     filters: tasks::TaskFilters,
     project_filter: String,
     assignee_filter: String,
+    label_filter: String,
     error: Option<String>,
     csrf_token: String,
 }
@@ -5981,6 +6159,8 @@ struct TaskDetailTemplate {
     project_name: String,
     assignee_name: String,
     assignees: Vec<tasks::UserOption>,
+    label_groups: Vec<labels::LabelGroup>,
+    task_labels: Vec<labels::Label>,
     comments: Vec<tasks::TaskComment>,
     activities: Vec<tasks::TaskActivity>,
     can_change_status: bool,
@@ -6030,6 +6210,13 @@ fn task_error_message(error: Option<&str>) -> Option<String> {
             Some("任务内容已在生成建议后发生变化，请重新生成".to_string())
         }
         Some("classification_failed") => Some("AI 分类应用失败，请重试".to_string()),
+        Some("label_invalid") => Some("标签名称或分组无效（名称需 1-40 个字符）".to_string()),
+        Some("label_taken") => Some("同名标签已存在".to_string()),
+        Some("label_missing") => Some("标签不存在或已被删除".to_string()),
+        Some("label_failed") => Some("标签保存失败，请重试".to_string()),
+        Some("label_ai_unavailable") => {
+            Some("AI 供应商未配置或不可用，无法执行 AI 打标".to_string())
+        }
         Some("feedback_failed") => {
             Some("反馈未保存：建议可能已处理、任务已变化，或当前账号无权限".to_string())
         }
@@ -6132,6 +6319,7 @@ async fn tasks_page(
         unassigned: query.unassigned.as_deref() == Some("1"),
         source: query.source.unwrap_or_default(),
         mine,
+        label_id: optional_id_to_i64(query.label.clone()).unwrap_or_default(),
     };
 
     let task_list = tasks::list_tasks(&db, &filters, user.id, is_admin).unwrap_or_default();
@@ -6225,9 +6413,11 @@ async fn tasks_page(
             summary,
             projects,
             assignees,
+            labels: labels::list_labels(&db).unwrap_or_default(),
             filters,
             project_filter,
             assignee_filter,
+            label_filter: query.label.unwrap_or_default(),
             error,
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
         }
@@ -6392,12 +6582,20 @@ async fn task_detail_page(
         .iter()
         .find(|o| o.kind == "investigation" && o.status == "ok")
         .cloned();
+    let selected_label_ids = labels::task_label_ids(&db, task_id).unwrap_or_default();
+    let task_labels = labels::list_labels(&db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|label| selected_label_ids.contains(&label.id))
+        .collect();
 
     Html(
         TaskDetailTemplate {
             current_user,
             assignee_name,
             project_name,
+            label_groups: labels::label_groups(&db, &selected_label_ids).unwrap_or_default(),
+            task_labels,
             assignees: tasks::assignee_options_for_task(
                 &db,
                 task.project_id,
@@ -7879,6 +8077,45 @@ async fn github_auto_sync_loop(state: AppState) {
                 summary.message()
             );
         }
+
+        maybe_label_new_issues(&state).await;
+    }
+}
+
+/// Catch-up pass for issues that arrived without labels (new syncs or a manual
+/// deletion). Runs at most once per tick and backs off for ten minutes after
+/// any pass so a failing AI service is not retried every minute.
+async fn maybe_label_new_issues(state: &AppState) {
+    if state
+        .issue_label_running
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let ready = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        labels::auto_enabled(&db)
+            && labels::auto_due(&db)
+            && labels::ai_ready(&db)
+            && labels::missing_candidates_exist(&db).unwrap_or(false)
+    };
+    if !ready {
+        return;
+    }
+    if state
+        .issue_label_running
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let summary = labels::run_batch(
+        state.db.clone(),
+        "missing".to_string(),
+        state.issue_label_running.clone(),
+    )
+    .await;
+    if summary.done > 0 || summary.errors > 0 {
+        eprintln!("Automatic issue labeling: {}", summary.message);
     }
 }
 
@@ -8246,6 +8483,7 @@ async fn main() {
         feishu_config,
         triage_manual_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         analysis_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        issue_label_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     let app = Router::new()
@@ -8300,6 +8538,10 @@ async fn main() {
         .route("/tasks/intelligence/:id/assignment", post(assignment_decision))
         .route("/tasks/calibration", get(calibration_page))
         .route("/tasks/calibration/run", post(calibration_run))
+        .route("/tasks/labels/run", post(task_labels_run))
+        .route("/tasks/labels/status", get(task_labels_status))
+        .route("/tasks/labels/library", post(task_labels_library))
+        .route("/tasks/labels/auto", post(task_labels_auto))
         .route("/tasks/triage/:id/review", post(triage_review))
         .route("/tasks/developers", get(developers_page).post(developer_profile_save))
         .route("/tasks/developers/:user_id/ai-analyze", post(developer_ai_analyze))
@@ -8315,6 +8557,7 @@ async fn main() {
         .route("/tasks/:id", get(task_detail_page))
         .route("/tasks/:id/update", post(task_update))
         .route("/tasks/:id/status", post(task_status))
+        .route("/tasks/:id/labels", post(task_labels_update))
         .route("/tasks/:id/quick-update", post(task_quick_update))
         .route("/tasks/:id/classify", post(task_ai_classify))
         .route("/tasks/:id/assignee-suggestion", get(task_assignee_suggestion))
