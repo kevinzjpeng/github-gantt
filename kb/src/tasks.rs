@@ -1490,6 +1490,7 @@ pub struct ProjectDirectoryRow {
     pub my_role: Option<String>,
     pub archived: bool,
     pub can_manage: bool,
+    pub responsible_count: i64,
 }
 
 pub fn project_directory(
@@ -1515,7 +1516,9 @@ pub fn project_directory(
                     (CASE WHEN :include_admin = 1 OR EXISTS (
                         SELECT 1 FROM project_members me
                         WHERE me.project_id = p.id AND me.user_id = :user_id AND me.role = 'owner'
-                    ) THEN 1 ELSE 0 END) AS can_manage
+                    ) THEN 1 ELSE 0 END) AS can_manage,
+                    (SELECT COUNT(*) FROM project_members pm_resp
+                        WHERE pm_resp.project_id = p.id AND pm_resp.responsible = 1)
              FROM projects p
              WHERE (:include_admin = 1 OR EXISTS (
                        SELECT 1 FROM project_members mine
@@ -1546,6 +1549,7 @@ pub fn project_directory(
                     my_role: row.get(7)?,
                     archived: row.get::<_, i64>(8)? != 0,
                     can_manage: row.get::<_, i64>(9)? != 0,
+                    responsible_count: row.get(10)?,
                 })
             },
         )

@@ -56,6 +56,7 @@
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">逾期</th>
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">已完成</th>
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">文章</th>
+                                    <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">负责团队</th>
                                     <th class="px-6 py-3 text-center text-xs font-medium text-gray-500 uppercase">我的角色</th>
                                     <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">操作</th>
                                 </tr>
@@ -73,6 +74,7 @@
                                     <td class="px-6 py-4 text-sm text-center {% if project.overdue_tasks > 0 %}text-red-600 font-semibold{% else %}text-gray-500{% endif %}">{{ project.overdue_tasks }}</td>
                                     <td class="px-6 py-4 text-sm text-center text-gray-700">{{ project.done_tasks }}</td>
                                     <td class="px-6 py-4 text-sm text-center text-gray-500">{{ project.article_count }}</td>
+                                    <td class="px-6 py-4 text-sm text-center">{% if project.responsible_count > 0 %}<a href="/projects/{{ project.id }}" class="font-medium text-indigo-700 hover:underline">{{ project.responsible_count }} 人</a>{% else %}<span class="text-gray-400 text-xs" title="未设置负责团队时，GitHub issue 可派给全部已绑定 GitHub 账号的成员">未设置</span>{% endif %}</td>
                                     <td class="px-6 py-4 text-sm text-center">{% match project.my_role %}{% when Some(role) %}<span class="px-2 py-0.5 rounded-full text-xs {% if role == "owner" %}bg-amber-100 text-amber-800{% else %}bg-slate-100 text-slate-700{% endif %}">{% if role == "owner" %}负责人{% else %}成员{% endif %}</span>{% when None %}<span class="text-gray-400 text-xs">-</span>{% endmatch %}</td>
                                     <td class="px-6 py-4 text-sm text-right whitespace-nowrap">
                                         {% if project.can_manage %}
