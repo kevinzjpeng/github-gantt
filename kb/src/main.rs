@@ -8,6 +8,7 @@ mod investigation;
 mod issue_intelligence;
 mod labels;
 mod profile_analysis;
+mod repo_cache;
 mod tasks;
 mod triage;
 
