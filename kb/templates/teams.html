@@ -64,7 +64,7 @@
                             <div class="w-7 h-7 rounded-full bg-gradient-to-br from-indigo-500 to-teal-500 flex items-center justify-center text-white text-xs font-semibold shrink-0">{{ member.display_name.chars().next().unwrap_or('?') }}</div>
                             {% endif %}
                             <div class="min-w-0">
-                                <span class="font-medium">{{ member.display_name }}</span>
+                                <a href="/tasks/developers#user-{{ member.user_id }}" class="font-medium text-indigo-600 hover:underline">{{ member.display_name }}</a>
                                 <span class="text-xs text-slate-500 ml-1">({{ member.username }})</span>
                                 {% if member.role == "lead" %}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs">负责人</span>{% endif %}
                             </div>

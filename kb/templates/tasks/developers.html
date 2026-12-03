@@ -36,7 +36,7 @@
     </section>
     <section class="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
         {% for card in cards %}
-        <article class="bg-white rounded-lg shadow p-5 space-y-3">
+        <article id="user-{{ card.profile.user_id }}" class="bg-white rounded-lg shadow p-5 space-y-3">
             <div class="flex items-start justify-between gap-3">
                 <div class="flex items-center gap-3 min-w-0">
                     {% if let Some(avatar) = card.avatar_url %}
