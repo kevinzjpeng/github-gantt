@@ -149,6 +149,26 @@ def start_server(port, handler):
     return server
 
 
+def prepare_local_repo():
+    """Investigations read code from a local git cache, so give octo/demo a real
+    checkout whose origin is a local bare repository."""
+    origin = os.path.join(RUN_DIR, "origin.git")
+    work = os.path.join(RUN_DIR, "work")
+    os.makedirs(os.path.join(work, "src"))
+    with open(os.path.join(work, "src", "app.py"), "w") as handle:
+        handle.write("def reconnect():\n    return session_timeout()\n")
+    env = dict(os.environ, GIT_AUTHOR_NAME="e2e", GIT_AUTHOR_EMAIL="e2e@example.com",
+               GIT_COMMITTER_NAME="e2e", GIT_COMMITTER_EMAIL="e2e@example.com")
+    subprocess.run(["git", "init", "-q", work], check=True)
+    subprocess.run(["git", "-C", work, "add", "."], check=True)
+    subprocess.run(["git", "-C", work, "commit", "-qm", "fixture"], check=True, env=env)
+    subprocess.run(["git", "clone", "-q", "--bare", work, origin], check=True)
+    cache = os.path.join(RUN_DIR, "cache", "octo__demo")
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    subprocess.run(["git", "clone", "-q", origin, cache], check=True)
+    return cache
+
+
 # ---------------------------------------------------------------- http client
 class Client:
     """Manual cookie handling: the app issues Secure cookies, which urllib's
@@ -274,13 +294,15 @@ def main():
 
         for key, value in [("ai_protocol", "openai"), ("ai_api_url", f"{AI}/v1/chat/completions"),
                            ("ai_api_key", "mock"), ("ai_model", "mock-model"),
-                           ("ai_investigation_steps", "4"), ("ai_deep_investigation_steps", "8")]:
+                           ("ai_investigation_steps", "4"), ("ai_deep_investigation_steps", "8"),
+                           ("repo_cache_dir", os.path.join(RUN_DIR, "cache"))]:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
         conn.commit()
+        prepare_local_repo()
 
         status, body = request(owner, "GET", f"{KB}/tasks/{task_id}", form=False)
         page_csrf = extract_csrf(body)
-        check("task page shows guidance card", "AI 引导与调研" in body)
+        check("task page shows guidance card", "调研设置与历史" in body)
         check("task page shows reply button", "生成回复建议" in body)
         check("task page shows investigate button", "AI 调研代码" in body)
         check("task page shows deep button", "30 步深度调研" in body)
@@ -343,7 +365,8 @@ def main():
         check("investigation finishes ok", inv and inv["status"] == "ok", f"inv={inv}")
         check("investigation used 2 steps", inv and inv["steps_used"] == 2, f"steps={inv and inv['steps_used']}")
         check("report contains root cause section", inv and "根因分析" in inv["content"], f"content={inv and inv['content'][:80]}")
-        check("file endpoint hit", HandlerGH.hits.get("/repos/octo/demo/contents/src/app.py", 0) >= 1,
+        check("local clone used instead of the contents API",
+              HandlerGH.hits.get("/repos/octo/demo/contents/src/app.py", 0) == 0,
               f"hits={HandlerGH.hits}")
         inv_users = [u for k, u in HandlerAI.calls if k == "investigation"]
         check("guidance fed to investigation AI", any("第二轮引导：补充串口日志片段" in u for u in inv_users))
