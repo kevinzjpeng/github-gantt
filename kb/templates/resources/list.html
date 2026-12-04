@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>资源管理 - 知识库管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="bg-slate-50 min-h-screen">
+<header class="bg-white border-b sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+        <a href="/" class="text-sm text-slate-500">← 知识库</a>
+        <h1 class="font-semibold">资源管理</h1>
+        <nav class="flex gap-1 text-sm">
+            <a href="/tasks" class="px-3 py-1.5 rounded hover:bg-slate-100">任务</a>
+            <a href="/projects" class="px-3 py-1.5 rounded hover:bg-slate-100">项目</a>
+            <a href="/teams" class="px-3 py-1.5 rounded hover:bg-slate-100">团队</a>
+            <a href="/resources" class="px-3 py-1.5 rounded bg-indigo-600 text-white">资源</a>
+        </nav>
+        {% if let Some(user) = current_user %}<span class="ml-auto text-sm text-slate-600">{{ user.display_name }}</span>{% endif %}
+    </div>
+</header>
+<main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+    {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
+    {% if let Some(message) = notice %}<div class="rounded bg-green-50 border border-green-200 text-green-700 px-4 py-3">{{ message }}</div>{% endif %}
+
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <form action="/resources" method="get" class="flex flex-wrap items-center gap-2">
+            <select name="status" class="border rounded px-3 py-1.5 text-sm">
+                <option value="">全部状态</option>
+                <option value="active" {% if filters.status.as_deref() == Some("active") %}selected{% endif %}>运行中</option>
+                <option value="inactive" {% if filters.status.as_deref() == Some("inactive") %}selected{% endif %}>已停用</option>
+                <option value="maintenance" {% if filters.status.as_deref() == Some("maintenance") %}selected{% endif %}>维护中</option>
+                <option value="decommissioned" {% if filters.status.as_deref() == Some("decommissioned") %}selected{% endif %}>已退役</option>
+            </select>
+            <select name="resource_type" class="border rounded px-3 py-1.5 text-sm">
+                <option value="">全部类型</option>
+                <option value="server" {% if filters.resource_type.as_deref() == Some("server") %}selected{% endif %}>服务器</option>
+                <option value="container" {% if filters.resource_type.as_deref() == Some("container") %}selected{% endif %}>容器</option>
+                <option value="service" {% if filters.resource_type.as_deref() == Some("service") %}selected{% endif %}>服务</option>
+                <option value="network" {% if filters.resource_type.as_deref() == Some("network") %}selected{% endif %}>网络设备</option>
+                <option value="storage" {% if filters.resource_type.as_deref() == Some("storage") %}selected{% endif %}>存储</option>
+            </select>
+            {% if !providers.is_empty() %}
+            <select name="provider" class="border rounded px-3 py-1.5 text-sm">
+                <option value="">全部厂商</option>
+                {% for p in providers %}
+                <option value="{{ p }}" {% if filters.provider.as_ref() == Some(p) %}selected{% endif %}>{{ p }}</option>
+                {% endfor %}
+            </select>
+            {% endif %}
+            <button class="px-3 py-1.5 bg-slate-200 rounded text-sm hover:bg-slate-300">筛选</button>
+        </form>
+        <a href="/resources/new" class="px-4 py-2 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700">+ 新增资源</a>
+    </div>
+
+    <div class="bg-white rounded-lg shadow overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead class="bg-slate-50 border-b">
+                <tr>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">名称</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">类型</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">操作系统</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">IP</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">状态</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">厂商</th>
+                    <th class="text-left px-4 py-3 font-medium text-slate-600">角色</th>
+                    <th class="px-4 py-3"></th>
+                </tr>
+            </thead>
+            <tbody class="divide-y">
+                {% for r in resources %}
+                <tr class="hover:bg-slate-50">
+                    <td class="px-4 py-3">
+                        <a href="/resources/{{ r.id }}" class="font-medium text-indigo-600 hover:underline">{{ r.name }}</a>
+                    </td>
+                    <td class="px-4 py-3 text-slate-600">
+                        {% match r.resource_type.as_str() %}
+                            {% when "server" %}服务器
+                            {% when "container" %}容器
+                            {% when "service" %}服务
+                            {% when "network" %}网络
+                            {% when "storage" %}存储
+                            {% when _ %}{{ r.resource_type }}
+                        {% endmatch %}
+                    </td>
+                    <td class="px-4 py-3 text-slate-600">
+                        {% if !r.os.is_empty() %}{{ r.os }} {{ r.os_version }}{% else %}-{% endif %}
+                    </td>
+                    <td class="px-4 py-3 text-slate-600 font-mono text-xs">
+                        {% if !r.private_ip.is_empty() %}{{ r.private_ip }}{% else if !r.public_ip.is_empty() %}{{ r.public_ip }}{% else %}-{% endif %}
+                    </td>
+                    <td class="px-4 py-3">
+                        {% match r.status.as_str() %}
+                            {% when "active" %}<span class="px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700">运行中</span>
+                            {% when "inactive" %}<span class="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-600">已停用</span>
+                            {% when "maintenance" %}<span class="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-700">维护中</span>
+                            {% when "decommissioned" %}<span class="px-2 py-0.5 rounded-full text-xs bg-red-100 text-red-700">已退役</span>
+                            {% when _ %}<span class="px-2 py-0.5 rounded-full text-xs bg-slate-100">{{ r.status }}</span>
+                        {% endmatch %}
+                    </td>
+                    <td class="px-4 py-3 text-slate-600">{% if !r.provider.is_empty() %}{{ r.provider }}{% else %}-{% endif %}</td>
+                    <td class="px-4 py-3 text-slate-600">{% if !r.role.is_empty() %}{{ r.role }}{% else %}-{% endif %}</td>
+                    <td class="px-4 py-3 text-right">
+                        <a href="/resources/{{ r.id }}/edit" class="text-xs text-indigo-600 hover:underline">编辑</a>
+                    </td>
+                </tr>
+                {% endfor %}
+                {% if resources.is_empty() %}
+                <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">暂无资源</td></tr>
+                {% endif %}
+            </tbody>
+        </table>
+    </div>
+</main>
+</body>
+</html>

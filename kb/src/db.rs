@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 19;
+const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 /// Default label vocabulary seeded on first setup. Type labels classify the
 /// kind of issue; platform labels mark affected systems. Both groups are
@@ -83,6 +83,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Task label migration failed: {}", error))?,
             18 => ensure_github_issue_comment_schema(&transaction)
                 .map_err(|error| format!("GitHub issue comment migration failed: {}", error))?,
+            19 => ensure_resources_schema(&transaction)
+                .map_err(|error| format!("Resources migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -856,6 +858,38 @@ fn ensure_feishu_report_schema(conn: &Connection) -> rusqlite::Result<()> {
             ON feishu_report_deliveries(status, next_attempt_at);
         CREATE INDEX IF NOT EXISTS idx_feishu_report_run
             ON feishu_report_deliveries(run_id);",
+    )
+}
+
+fn ensure_resources_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS resources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 200),
+            resource_type TEXT NOT NULL DEFAULT 'server'
+                CHECK(resource_type IN ('server', 'container', 'service', 'network', 'storage')),
+            os TEXT NOT NULL DEFAULT '',
+            os_version TEXT NOT NULL DEFAULT '',
+            kernel TEXT NOT NULL DEFAULT '',
+            arch TEXT NOT NULL DEFAULT '',
+            public_ip TEXT NOT NULL DEFAULT '',
+            private_ip TEXT NOT NULL DEFAULT '',
+            ssh_port INTEGER NOT NULL DEFAULT 22,
+            cpu TEXT NOT NULL DEFAULT '',
+            memory_gb REAL,
+            disk_gb REAL,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active', 'inactive', 'maintenance', 'decommissioned')),
+            provider TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_resources_status ON resources(status);
+        CREATE INDEX IF NOT EXISTS idx_resources_type ON resources(resource_type);",
     )
 }
 

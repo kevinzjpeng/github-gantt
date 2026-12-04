@@ -9,6 +9,7 @@ mod issue_intelligence;
 mod labels;
 mod profile_analysis;
 mod repo_cache;
+mod resources;
 mod tasks;
 mod triage;
 
@@ -5055,6 +5056,318 @@ async fn team_member_remove(
     Redirect::to("/teams?notice=member_removed").into_response()
 }
 
+#[derive(Template)]
+#[template(path = "resources/list.html")]
+struct ResourcesListTemplate {
+    current_user: Option<User>,
+    resources: Vec<resources::Resource>,
+    providers: Vec<String>,
+    filters: resources::ResourceFilters,
+    csrf_token: String,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "resources/detail.html")]
+struct ResourceDetailTemplate {
+    current_user: Option<User>,
+    resource: resources::Resource,
+    csrf_token: String,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "resources/form.html")]
+struct ResourceFormTemplate {
+    current_user: Option<User>,
+    resource: Option<resources::Resource>,
+    csrf_token: String,
+    error: Option<String>,
+    resource_type: String,
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourceQuery {
+    status: Option<String>,
+    resource_type: Option<String>,
+    provider: Option<String>,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourceFormData {
+    csrf_token: String,
+    name: String,
+    resource_type: Option<String>,
+    os: Option<String>,
+    os_version: Option<String>,
+    kernel: Option<String>,
+    arch: Option<String>,
+    public_ip: Option<String>,
+    private_ip: Option<String>,
+    ssh_port: Option<String>,
+    cpu: Option<String>,
+    memory_gb: Option<String>,
+    disk_gb: Option<String>,
+    status: Option<String>,
+    provider: Option<String>,
+    region: Option<String>,
+    role: Option<String>,
+    notes: Option<String>,
+}
+
+async fn resources_page(
+    jar: CookieJar,
+    Query(query): Query<ResourceQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+    let filters = resources::ResourceFilters {
+        status: query.status.clone(),
+        resource_type: query.resource_type.clone(),
+        provider: query.provider.clone(),
+    };
+
+    let resources = resources::list_resources(&db, &filters).unwrap_or_default();
+    let providers = resources::list_providers(&db).unwrap_or_default();
+
+    Html(
+        ResourcesListTemplate {
+            current_user: Some(user),
+            resources,
+            providers,
+            filters,
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+            error: task_error_message(query.error.as_deref()),
+            notice: decoded_notice(query.notice.as_deref()),
+        }
+        .render()
+        .unwrap(),
+    )
+    .into_response()
+}
+
+async fn resource_new_page(
+    jar: CookieJar,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+    Html(
+        ResourceFormTemplate {
+            current_user: Some(user),
+            resource: None,
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+            error: None,
+            resource_type: "server".to_string(),
+            status: "active".to_string(),
+        }
+        .render()
+        .unwrap(),
+    )
+    .into_response()
+}
+
+async fn resource_create(
+    jar: CookieJar,
+    State(state): State<AppState>,
+    Form(form): Form<ResourceFormData>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to("/resources?error=csrf").into_response();
+    }
+
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Redirect::to("/resources/new?error=name_required").into_response();
+    }
+
+    let resource_type = form.resource_type.as_deref().unwrap_or("server");
+    let status = form.status.as_deref().unwrap_or("active");
+    let ssh_port = form
+        .ssh_port
+        .as_deref()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(22);
+    let memory_gb = form.memory_gb.as_deref().and_then(|v| v.parse::<f64>().ok());
+    let disk_gb = form.disk_gb.as_deref().and_then(|v| v.parse::<f64>().ok());
+
+    match resources::create_resource(
+        &db,
+        name,
+        resource_type,
+        form.os.as_deref().unwrap_or(""),
+        form.os_version.as_deref().unwrap_or(""),
+        form.kernel.as_deref().unwrap_or(""),
+        form.arch.as_deref().unwrap_or(""),
+        form.public_ip.as_deref().unwrap_or(""),
+        form.private_ip.as_deref().unwrap_or(""),
+        ssh_port,
+        form.cpu.as_deref().unwrap_or(""),
+        memory_gb,
+        disk_gb,
+        status,
+        form.provider.as_deref().unwrap_or(""),
+        form.region.as_deref().unwrap_or(""),
+        form.role.as_deref().unwrap_or(""),
+        form.notes.as_deref().unwrap_or(""),
+        Some(user.id),
+    ) {
+        Ok(_) => Redirect::to("/resources?notice=created").into_response(),
+        Err(_) => Redirect::to("/resources/new?error=create_failed").into_response(),
+    }
+}
+
+async fn resource_detail_page(
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(resource) = resources::get_resource(&db, id).unwrap_or(None) else {
+        return Redirect::to("/resources?error=not_found").into_response();
+    };
+
+    Html(
+        ResourceDetailTemplate {
+            current_user: Some(user),
+            resource,
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+            error: None,
+            notice: None,
+        }
+        .render()
+        .unwrap(),
+    )
+    .into_response()
+}
+
+async fn resource_edit_page(
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(resource) = resources::get_resource(&db, id).unwrap_or(None) else {
+        return Redirect::to("/resources?error=not_found").into_response();
+    };
+
+    let resource_type = resource.resource_type.clone();
+    let status = resource.status.clone();
+
+    Html(
+        ResourceFormTemplate {
+            current_user: Some(user),
+            resource: Some(resource),
+            csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
+            error: None,
+            resource_type,
+            status,
+        }
+        .render()
+        .unwrap(),
+    )
+    .into_response()
+}
+
+async fn resource_update(
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<ResourceFormData>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, &form.csrf_token) {
+        return Redirect::to(&format!("/resources/{}?error=csrf", id)).into_response();
+    }
+
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Redirect::to(&format!("/resources/{}/edit?error=name_required", id)).into_response();
+    }
+
+    let resource_type = form.resource_type.as_deref().unwrap_or("server");
+    let status = form.status.as_deref().unwrap_or("active");
+    let ssh_port = form
+        .ssh_port
+        .as_deref()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(22);
+    let memory_gb = form.memory_gb.as_deref().and_then(|v| v.parse::<f64>().ok());
+    let disk_gb = form.disk_gb.as_deref().and_then(|v| v.parse::<f64>().ok());
+
+    match resources::update_resource(
+        &db,
+        id,
+        name,
+        resource_type,
+        form.os.as_deref().unwrap_or(""),
+        form.os_version.as_deref().unwrap_or(""),
+        form.kernel.as_deref().unwrap_or(""),
+        form.arch.as_deref().unwrap_or(""),
+        form.public_ip.as_deref().unwrap_or(""),
+        form.private_ip.as_deref().unwrap_or(""),
+        ssh_port,
+        form.cpu.as_deref().unwrap_or(""),
+        memory_gb,
+        disk_gb,
+        status,
+        form.provider.as_deref().unwrap_or(""),
+        form.region.as_deref().unwrap_or(""),
+        form.role.as_deref().unwrap_or(""),
+        form.notes.as_deref().unwrap_or(""),
+    ) {
+        Ok(true) => Redirect::to(&format!("/resources/{}?notice=updated", id)).into_response(),
+        _ => Redirect::to(&format!("/resources/{}/edit?error=update_failed", id)).into_response(),
+    }
+}
+
+async fn resource_delete(
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(user) = get_current_user(&jar, &state) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !user_is_admin(&user) {
+        return Redirect::to("/resources?error=permission").into_response();
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if !verify_csrf(&db, &jar, form.csrf_token.as_deref().unwrap_or("")) {
+        return Redirect::to("/resources?error=csrf").into_response();
+    }
+    let _ = resources::delete_resource(&db, id);
+    Redirect::to("/resources?notice=deleted").into_response()
+}
+
 async fn admin_update_settings(
     jar: CookieJar,
     State(state): State<AppState>,
@@ -8612,6 +8925,13 @@ async fn main() {
         .route("/teams", get(teams_page).post(team_create))
         .route("/teams/:id/members/add", post(team_member_add))
         .route("/teams/:id/members/:user_id/remove", post(team_member_remove))
+        .route("/resources", get(resources_page))
+        .route("/resources/new", get(resource_new_page))
+        .route("/resources/create", post(resource_create))
+        .route("/resources/:id", get(resource_detail_page))
+        .route("/resources/:id/edit", get(resource_edit_page))
+        .route("/resources/:id/update", post(resource_update))
+        .route("/resources/:id/delete", post(resource_delete))
         .route("/tasks/create", post(task_create))
         .route("/tasks/:id", get(task_detail_page))
         .route("/tasks/:id/update", post(task_update))

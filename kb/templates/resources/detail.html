@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ resource.name }} - 资源管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="bg-slate-50 min-h-screen">
+<header class="bg-white border-b sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+        <a href="/" class="text-sm text-slate-500">← 知识库</a>
+        <h1 class="font-semibold">资源管理</h1>
+        <nav class="flex gap-1 text-sm">
+            <a href="/tasks" class="px-3 py-1.5 rounded hover:bg-slate-100">任务</a>
+            <a href="/projects" class="px-3 py-1.5 rounded hover:bg-slate-100">项目</a>
+            <a href="/teams" class="px-3 py-1.5 rounded hover:bg-slate-100">团队</a>
+            <a href="/resources" class="px-3 py-1.5 rounded bg-indigo-600 text-white">资源</a>
+        </nav>
+        {% if let Some(user) = current_user %}<span class="ml-auto text-sm text-slate-600">{{ user.display_name }}</span>{% endif %}
+    </div>
+</header>
+<main class="max-w-5xl mx-auto px-4 py-6 space-y-6">
+    {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
+    {% if let Some(notice) = notice %}<div class="rounded bg-green-50 border border-green-200 text-green-700 px-4 py-3">{{ notice }}</div>{% endif %}
+
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+            <h2 class="text-xl font-semibold">{{ resource.name }}</h2>
+            {% match resource.status.as_str() %}
+                {% when "active" %}<span class="px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700">运行中</span>
+                {% when "inactive" %}<span class="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-600">已停用</span>
+                {% when "maintenance" %}<span class="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-700">维护中</span>
+                {% when "decommissioned" %}<span class="px-2 py-0.5 rounded-full text-xs bg-red-100 text-red-700">已退役</span>
+                {% when _ %}<span class="px-2 py-0.5 rounded-full text-xs bg-slate-100">{{ resource.status }}</span>
+            {% endmatch %}
+        </div>
+        <div class="flex gap-2">
+            <a href="/resources/{{ resource.id }}/edit" class="px-4 py-2 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700">编辑</a>
+            {% if let Some(user) = current_user %}{% if user.role == "admin" %}
+            <form action="/resources/{{ resource.id }}/delete" method="post" onsubmit="return confirm('确定删除此资源？')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="px-4 py-2 bg-red-600 text-white rounded text-sm hover:bg-red-700">删除</button>
+            </form>
+            {% endif %}{% endif %}
+        </div>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-6">
+        <section class="bg-white rounded-lg shadow p-5">
+            <h3 class="font-semibold text-slate-800 mb-4">系统信息</h3>
+            <dl class="space-y-2 text-sm">
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">类型</dt><dd>
+                    {% match resource.resource_type.as_str() %}
+                        {% when "server" %}服务器
+                        {% when "container" %}容器
+                        {% when "service" %}服务
+                        {% when "network" %}网络设备
+                        {% when "storage" %}存储
+                        {% when _ %}{{ resource.resource_type }}
+                    {% endmatch %}
+                </dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">操作系统</dt><dd>{% if !resource.os.is_empty() %}{{ resource.os }} {{ resource.os_version }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">内核</dt><dd>{% if !resource.kernel.is_empty() %}{{ resource.kernel }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">架构</dt><dd>{% if !resource.arch.is_empty() %}{{ resource.arch }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">CPU</dt><dd>{% if !resource.cpu.is_empty() %}{{ resource.cpu }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">内存</dt><dd>{% if let Some(gb) = resource.memory_gb %}{{ gb }} GB{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">磁盘</dt><dd>{% if let Some(gb) = resource.disk_gb %}{{ gb }} GB{% else %}-{% endif %}</dd></div>
+            </dl>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5">
+            <h3 class="font-semibold text-slate-800 mb-4">网络</h3>
+            <dl class="space-y-2 text-sm">
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">公网 IP</dt><dd class="font-mono">{% if !resource.public_ip.is_empty() %}{{ resource.public_ip }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">内网 IP</dt><dd class="font-mono">{% if !resource.private_ip.is_empty() %}{{ resource.private_ip }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">SSH 端口</dt><dd>{{ resource.ssh_port }}</dd></div>
+            </dl>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5">
+            <h3 class="font-semibold text-slate-800 mb-4">部署信息</h3>
+            <dl class="space-y-2 text-sm">
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">厂商</dt><dd>{% if !resource.provider.is_empty() %}{{ resource.provider }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">地域</dt><dd>{% if !resource.region.is_empty() %}{{ resource.region }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">角色</dt><dd>{% if !resource.role.is_empty() %}{{ resource.role }}{% else %}-{% endif %}</dd></div>
+            </dl>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5">
+            <h3 class="font-semibold text-slate-800 mb-4">其他</h3>
+            <dl class="space-y-2 text-sm">
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">备注</dt><dd>{% if !resource.notes.is_empty() %}{{ resource.notes }}{% else %}-{% endif %}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">创建时间</dt><dd>{{ resource.created_at }}</dd></div>
+                <div class="flex"><dt class="w-28 text-slate-500 shrink-0">更新时间</dt><dd>{{ resource.updated_at }}</dd></div>
+            </dl>
+        </section>
+    </div>
+</main>
+</body>
+</html>

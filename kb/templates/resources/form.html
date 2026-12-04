@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% if let Some(r) = resource %}编辑 {{ r.name }}{% else %}新增资源{% endif %} - 资源管理</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="bg-slate-50 min-h-screen">
+<header class="bg-white border-b sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+        <a href="/" class="text-sm text-slate-500">← 知识库</a>
+        <h1 class="font-semibold">资源管理</h1>
+        <nav class="flex gap-1 text-sm">
+            <a href="/tasks" class="px-3 py-1.5 rounded hover:bg-slate-100">任务</a>
+            <a href="/projects" class="px-3 py-1.5 rounded hover:bg-slate-100">项目</a>
+            <a href="/teams" class="px-3 py-1.5 rounded hover:bg-slate-100">团队</a>
+            <a href="/resources" class="px-3 py-1.5 rounded bg-indigo-600 text-white">资源</a>
+        </nav>
+        {% if let Some(user) = current_user %}<span class="ml-auto text-sm text-slate-600">{{ user.display_name }}</span>{% endif %}
+    </div>
+</header>
+<main class="max-w-3xl mx-auto px-4 py-6 space-y-6">
+    {% if let Some(message) = error %}<div class="rounded bg-red-50 border border-red-200 text-red-700 px-4 py-3">{{ message }}</div>{% endif %}
+
+    <form action="{% if let Some(r) = resource %}/resources/{{ r.id }}/update{% else %}/resources/create{% endif %}" method="post" class="space-y-6">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <section class="bg-white rounded-lg shadow p-5 space-y-4">
+            <h3 class="font-semibold text-slate-800">基本信息</h3>
+            <div class="grid md:grid-cols-2 gap-4">
+                <label class="text-sm"><span class="block text-slate-700 mb-1">名称 *</span><input name="name" required maxlength="200" value="{% if let Some(r) = resource %}{{ r.name }}{% endif %}" class="w-full border rounded p-2" placeholder="web-server-01"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">类型</span>
+                    <select name="resource_type" class="w-full border rounded p-2">
+                        <option value="server" {% if resource_type == "server" %}selected{% endif %}>服务器</option>
+                        <option value="container" {% if resource_type == "container" %}selected{% endif %}>容器</option>
+                        <option value="service" {% if resource_type == "service" %}selected{% endif %}>服务</option>
+                        <option value="network" {% if resource_type == "network" %}selected{% endif %}>网络设备</option>
+                        <option value="storage" {% if resource_type == "storage" %}selected{% endif %}>存储</option>
+                    </select>
+                </label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">状态</span>
+                    <select name="status" class="w-full border rounded p-2">
+                        <option value="active" {% if status == "active" %}selected{% endif %}>运行中</option>
+                        <option value="inactive" {% if status == "inactive" %}selected{% endif %}>已停用</option>
+                        <option value="maintenance" {% if status == "maintenance" %}selected{% endif %}>维护中</option>
+                        <option value="decommissioned" {% if status == "decommissioned" %}selected{% endif %}>已退役</option>
+                    </select>
+                </label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">角色/用途</span><input name="role" value="{% if let Some(r) = resource %}{{ r.role }}{% endif %}" class="w-full border rounded p-2" placeholder="Web 服务器 / 数据库"></label>
+            </div>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5 space-y-4">
+            <h3 class="font-semibold text-slate-800">系统信息</h3>
+            <div class="grid md:grid-cols-2 gap-4">
+                <label class="text-sm"><span class="block text-slate-700 mb-1">操作系统</span><input name="os" value="{% if let Some(r) = resource %}{{ r.os }}{% endif %}" class="w-full border rounded p-2" placeholder="Ubuntu"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">版本</span><input name="os_version" value="{% if let Some(r) = resource %}{{ r.os_version }}{% endif %}" class="w-full border rounded p-2" placeholder="22.04"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">内核版本</span><input name="kernel" value="{% if let Some(r) = resource %}{{ r.kernel }}{% endif %}" class="w-full border rounded p-2" placeholder="5.15.0-91-generic"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">架构</span><input name="arch" value="{% if let Some(r) = resource %}{{ r.arch }}{% endif %}" class="w-full border rounded p-2" placeholder="x86_64"></label>
+                <label class="text-sm md:col-span-2"><span class="block text-slate-700 mb-1">CPU</span><input name="cpu" value="{% if let Some(r) = resource %}{{ r.cpu }}{% endif %}" class="w-full border rounded p-2" placeholder="Intel Xeon E5-2680 v4"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">内存 (GB)</span><input name="memory_gb" type="number" step="0.5" value="{% if let Some(r) = resource %}{% if let Some(gb) = r.memory_gb %}{{ gb }}{% endif %}{% endif %}" class="w-full border rounded p-2" placeholder="16"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">磁盘 (GB)</span><input name="disk_gb" type="number" step="1" value="{% if let Some(r) = resource %}{% if let Some(gb) = r.disk_gb %}{{ gb }}{% endif %}{% endif %}" class="w-full border rounded p-2" placeholder="500"></label>
+            </div>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5 space-y-4">
+            <h3 class="font-semibold text-slate-800">网络</h3>
+            <div class="grid md:grid-cols-2 gap-4">
+                <label class="text-sm"><span class="block text-slate-700 mb-1">公网 IP</span><input name="public_ip" value="{% if let Some(r) = resource %}{{ r.public_ip }}{% endif %}" class="w-full border rounded p-2 font-mono" placeholder="1.2.3.4"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">内网 IP</span><input name="private_ip" value="{% if let Some(r) = resource %}{{ r.private_ip }}{% endif %}" class="w-full border rounded p-2 font-mono" placeholder="192.168.1.100"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">SSH 端口</span><input name="ssh_port" type="number" value="{% if let Some(r) = resource %}{{ r.ssh_port }}{% else %}22{% endif %}" class="w-full border rounded p-2" placeholder="22"></label>
+            </div>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5 space-y-4">
+            <h3 class="font-semibold text-slate-800">部署信息</h3>
+            <div class="grid md:grid-cols-2 gap-4">
+                <label class="text-sm"><span class="block text-slate-700 mb-1">云厂商</span><input name="provider" value="{% if let Some(r) = resource %}{{ r.provider }}{% endif %}" class="w-full border rounded p-2" placeholder="阿里云 / AWS / 自建"></label>
+                <label class="text-sm"><span class="block text-slate-700 mb-1">地域</span><input name="region" value="{% if let Some(r) = resource %}{{ r.region }}{% endif %}" class="w-full border rounded p-2" placeholder="cn-hangzhou / us-east-1"></label>
+            </div>
+        </section>
+
+        <section class="bg-white rounded-lg shadow p-5 space-y-4">
+            <h3 class="font-semibold text-slate-800">备注</h3>
+            <textarea name="notes" rows="3" class="w-full border rounded p-2 text-sm" placeholder="其他说明...">{% if let Some(r) = resource %}{{ r.notes }}{% endif %}</textarea>
+        </section>
+
+        <div class="flex gap-3">
+            <button class="px-6 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700">{% if resource.is_some() %}保存修改{% else %}创建{% endif %}</button>
+            <a href="/resources" class="px-6 py-2 bg-slate-200 rounded hover:bg-slate-300">取消</a>
+        </div>
+    </form>
+</main>
+</body>
+</html>
