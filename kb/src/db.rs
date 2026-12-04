@@ -1,7 +1,7 @@
 use bcrypt::{hash, DEFAULT_COST};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const CURRENT_SCHEMA_VERSION: i64 = 18;
+const CURRENT_SCHEMA_VERSION: i64 = 19;
 
 /// Default label vocabulary seeded on first setup. Type labels classify the
 /// kind of issue; platform labels mark affected systems. Both groups are
@@ -81,6 +81,8 @@ pub fn initialize(conn: &mut Connection) -> Result<MigrationReport, String> {
                 .map_err(|error| format!("Task GitHub created time migration failed: {}", error))?,
             17 => ensure_task_label_schema(&transaction)
                 .map_err(|error| format!("Task label migration failed: {}", error))?,
+            18 => ensure_github_issue_comment_schema(&transaction)
+                .map_err(|error| format!("GitHub issue comment migration failed: {}", error))?,
             _ => return Err(format!("Unknown database migration: {}", from_version)),
         }
 
@@ -739,6 +741,35 @@ fn ensure_task_github_created_schema(conn: &Connection) -> rusqlite::Result<()> 
     ensure_column(conn, "tasks", "github_created_at", "DATETIME")
 }
 
+/// Issue comments are cached locally so the task page works without hitting the
+/// GitHub API on every view. `github_comments_total` records the count GitHub
+/// reported at the last sync; a mismatch (new or deleted comments) triggers a
+/// refresh, which is what keeps the cache fresh without polling per comment.
+fn ensure_github_issue_comment_schema(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(
+        conn,
+        "tasks",
+        "github_comments_total",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "tasks", "github_comments_synced_at", "DATETIME")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS github_issue_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            github_comment_id INTEGER NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            github_created_at TEXT,
+            github_updated_at TEXT,
+            synced_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (task_id, github_comment_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_github_issue_comments_task
+            ON github_issue_comments(task_id, github_created_at);",
+    )
+}
+
 fn ensure_task_label_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS task_labels (
@@ -931,6 +962,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "guidance edits must cascade with their task");
+    }
+
+    #[test]
+    fn github_issue_comment_upgrade_creates_cache_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('gh')", [])
+            .unwrap();
+        let project_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title) VALUES (?1, 'has comments')",
+            [project_id],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute_batch(
+            "DROP TABLE github_issue_comments;
+             ALTER TABLE tasks DROP COLUMN github_comments_total;
+             ALTER TABLE tasks DROP COLUMN github_comments_synced_at;
+             PRAGMA user_version = 18",
+        )
+        .unwrap();
+
+        initialize(&mut conn).unwrap();
+        initialize(&mut conn).unwrap();
+
+        assert!(has_column(&conn, "tasks", "github_comments_total").unwrap());
+        assert!(has_column(&conn, "tasks", "github_comments_synced_at").unwrap());
+        conn.execute(
+            "INSERT INTO github_issue_comments (task_id, github_comment_id, author, body)
+             VALUES (?1, 9001, 'reporter', 'still broken')",
+            [task_id],
+        )
+        .unwrap();
+        let comment_id = conn.last_insert_rowid();
+        conn.execute("DELETE FROM tasks WHERE id=?1", [task_id])
+            .unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM github_issue_comments WHERE id=?1",
+                [comment_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "issue comments must cascade with their task");
     }
 
     #[test]

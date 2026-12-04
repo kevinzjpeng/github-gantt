@@ -6174,6 +6174,10 @@ struct TaskDetailTemplate {
     latest_investigation: Option<investigation::OutputRow>,
     guidance_edits: Vec<investigation::GuidanceEditRow>,
     issue_analysis: Option<issue_intelligence::TaskAnalysisView>,
+    github_comments: Vec<github::SyncedComment>,
+    github_comment_total: i64,
+    github_comments_truncated: bool,
+    github_comments_synced_at: Option<String>,
     notice: Option<String>,
     error: Option<String>,
     csrf_token: String,
@@ -6589,6 +6593,13 @@ async fn task_detail_page(
         .into_iter()
         .filter(|label| selected_label_ids.contains(&label.id))
         .collect();
+    let (github_comment_total, github_comments_synced_at) = github::comment_sync_meta(&db, task_id);
+    let github_comments = if task.github_url.is_some() {
+        github::list_issue_comments(&db, task_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let github_comments_truncated = github_comment_total > github_comments.len() as i64;
 
     Html(
         TaskDetailTemplate {
@@ -6624,6 +6635,10 @@ async fn task_detail_page(
                 user_is_admin(&user),
             )
             .unwrap_or(None),
+            github_comments,
+            github_comment_total,
+            github_comments_truncated,
+            github_comments_synced_at,
             notice: decoded_notice(query.notice.as_deref()),
             error: task_error_message(query.error.as_deref()),
             csrf_token: get_or_create_csrf_token(&db, &jar).unwrap_or_default(),
@@ -7990,6 +8005,8 @@ async fn run_sync_plans(
         total.unchanged += summary.unchanged;
         total.local_newer += summary.local_newer;
         total.ignored += summary.ignored;
+        total.comments += summary.comments;
+        total.comment_errors += summary.comment_errors;
         total.truncated |= summary.truncated;
         if !summary.succeeded() {
             failures += 1;
@@ -8002,6 +8019,10 @@ async fn run_sync_plans(
     total.errors.truncate(3);
     total
 }
+
+/// Comment refreshes issue one API request each, so a run only takes the most
+/// recently updated issues; the rest are picked up by later syncs.
+const MAX_COMMENT_SYNCS_PER_RUN: usize = 20;
 
 /// Fetches one watched repository and writes the tasks. The database lock is
 /// released before every await so a slow GitHub answer never blocks the site.
@@ -8018,12 +8039,49 @@ async fn run_sync_plan(
                 truncated,
                 ..github::SyncSummary::default()
             };
-            {
+            let candidates = {
                 let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 for issue in &issues {
                     match github::upsert_issue(&db, &plan, issue) {
                         Ok(outcome) => summary.count(outcome),
                         Err(error) => summary.reject(error),
+                    }
+                }
+                github::comment_sync_candidates(&db, &plan, &issues).unwrap_or_default()
+            };
+            for candidate in candidates.into_iter().take(MAX_COMMENT_SYNCS_PER_RUN) {
+                let fetched = github::fetch_issue_comments_for_storage(
+                    &client,
+                    &plan.credential,
+                    &plan.full_name,
+                    candidate.issue_number,
+                )
+                .await;
+                match fetched {
+                    Ok(comments) => {
+                        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                        match github::replace_issue_comments(
+                            &db,
+                            candidate.task_id,
+                            candidate.github_total,
+                            &comments,
+                        ) {
+                            Ok(()) => summary.comments += 1,
+                            Err(error) => {
+                                eprintln!(
+                                    "GitHub comments of {}#{} failed: {}",
+                                    plan.full_name, candidate.issue_number, error
+                                );
+                                summary.comment_errors += 1;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "GitHub comments of {}#{} failed: {}",
+                            plan.full_name, candidate.issue_number, error
+                        );
+                        summary.comment_errors += 1;
                     }
                 }
             }

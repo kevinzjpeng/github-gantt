@@ -99,6 +99,9 @@ pub struct SyncSummary {
     pub unchanged: usize,
     pub local_newer: usize,
     pub ignored: usize,
+    /// Issues whose cached comments were refreshed in this run.
+    pub comments: usize,
+    pub comment_errors: usize,
     pub truncated: bool,
     pub errors: Vec<String>,
     pub error: Option<String>,
@@ -142,6 +145,15 @@ impl SyncSummary {
                     "新增 {} · 更新 {} · 无变化 {} · 本地较新 {} · 忽略 {}",
                     self.created, self.updated, self.unchanged, self.local_newer, self.ignored
                 );
+                if self.comments > 0 {
+                    message.push_str(&format!(" · 同步评论 {} 个 Issue", self.comments));
+                }
+                if self.comment_errors > 0 {
+                    message.push_str(&format!(
+                        "；{} 个 Issue 的评论同步失败",
+                        self.comment_errors
+                    ));
+                }
                 if self.truncated {
                     message.push_str(&format!("（只取最近 {} 条）", MAX_ISSUES_PER_SYNC));
                 }
@@ -196,6 +208,10 @@ pub struct GitHubIssue {
     pub assignees: Vec<GitHubActor>,
     #[serde(default)]
     pub user: Option<GitHubActor>,
+    /// Number of comments GitHub reports for the issue. Comparing this with the
+    /// cached count is how the sync decides whether comments need a refetch.
+    #[serde(default)]
+    pub comments: i64,
 }
 
 fn truncate_chars(value: &str, maximum: usize) -> String {
@@ -1347,6 +1363,185 @@ pub async fn fetch_issue_comments(
     Ok((comments, truncated))
 }
 
+/// A comment kept in the local cache. Latest comments win when a thread exceeds
+/// one page, which is what the task page wants to show anyway.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncedComment {
+    pub id: i64,
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommentSyncCandidate {
+    pub task_id: i64,
+    pub issue_number: i64,
+    pub github_total: i64,
+}
+
+pub const MAX_STORED_COMMENTS: usize = 100;
+pub const MAX_STORED_COMMENT_CHARS: usize = 8000;
+
+pub async fn fetch_issue_comments_for_storage(
+    client: &reqwest::Client,
+    credential: &Credential,
+    full_name: &str,
+    issue_number: i64,
+) -> Result<Vec<SyncedComment>, String> {
+    let url = format!(
+        "{}/repos/{}/issues/{}/comments?per_page={}&sort=created&direction=desc",
+        credential.api_base, full_name, issue_number, MAX_STORED_COMMENTS
+    );
+    let body = github_json(client, credential, &url).await?;
+    let items = body.as_array().cloned().unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .take(MAX_STORED_COMMENTS)
+        .filter_map(|item| {
+            let id = item["id"].as_i64()?;
+            Some(SyncedComment {
+                id,
+                author: item["user"]["login"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                body: truncate_chars(
+                    item["body"].as_str().unwrap_or(""),
+                    MAX_STORED_COMMENT_CHARS,
+                ),
+                created_at: github_time_to_sql(item["created_at"].as_str().unwrap_or("")),
+                updated_at: github_time_to_sql(item["updated_at"].as_str().unwrap_or("")),
+            })
+        })
+        .collect())
+}
+
+/// Issues whose GitHub comment count differs from the cached count, either
+/// because comments were added or removed.
+pub fn comment_sync_candidates(
+    conn: &Connection,
+    plan: &SyncPlan,
+    issues: &[GitHubIssue],
+) -> Result<Vec<CommentSyncCandidate>, String> {
+    let mut candidates = Vec::new();
+    for issue in issues.iter().filter(|issue| !is_pull_request(issue)) {
+        let stored = conn
+            .query_row(
+                "SELECT id, github_comments_total FROM tasks
+                 WHERE github_repo_id = ?1 AND github_issue_number = ?2",
+                params![plan.repo_id, issue.number],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|error| format!("Failed to read cached comment count: {}", error))?;
+        let Some((task_id, stored_total)) = stored else {
+            continue;
+        };
+        if issue.comments != stored_total {
+            candidates.push(CommentSyncCandidate {
+                task_id,
+                issue_number: issue.number,
+                github_total: issue.comments,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+pub fn replace_issue_comments(
+    conn: &Connection,
+    task_id: i64,
+    github_total: i64,
+    comments: &[SyncedComment],
+) -> Result<(), String> {
+    conn.execute_batch("SAVEPOINT github_comment_sync")
+        .map_err(|error| format!("Failed to start comment update: {}", error))?;
+    let result = (|| -> Result<(), String> {
+        conn.execute(
+            "DELETE FROM github_issue_comments WHERE task_id = ?1",
+            [task_id],
+        )
+        .map_err(|error| format!("Failed to clear cached comments: {}", error))?;
+        let synced_at = sql_now();
+        for comment in comments {
+            conn.execute(
+                "INSERT INTO github_issue_comments (
+                    task_id, github_comment_id, author, body, github_created_at,
+                    github_updated_at, synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    task_id,
+                    comment.id,
+                    comment.author,
+                    comment.body,
+                    comment.created_at,
+                    comment.updated_at,
+                    synced_at
+                ],
+            )
+            .map_err(|error| format!("Failed to store issue comment {}: {}", comment.id, error))?;
+        }
+        // The marker stores GitHub's own count, not the number of cached rows:
+        // a thread longer than one page would otherwise be refetched forever.
+        conn.execute(
+            "UPDATE tasks SET github_comments_total = ?1, github_comments_synced_at = ?2
+             WHERE id = ?3",
+            params![github_total, synced_at, task_id],
+        )
+        .map_err(|error| format!("Failed to record comment sync: {}", error))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE github_comment_sync")
+                .map_err(|error| format!("Failed to commit comment update: {}", error))?;
+            Ok(())
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO github_comment_sync; RELEASE github_comment_sync")
+                .map_err(|rollback_error| {
+                    format!("{}; rollback failed: {}", error, rollback_error)
+                })?;
+            Err(error)
+        }
+    }
+}
+
+pub fn list_issue_comments(conn: &Connection, task_id: i64) -> Result<Vec<SyncedComment>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT github_comment_id, author, body, github_created_at, github_updated_at
+             FROM github_issue_comments
+             WHERE task_id = ?1
+             ORDER BY github_created_at ASC, github_comment_id ASC",
+        )
+        .map_err(|error| format!("Failed to read cached comments: {}", error))?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok(SyncedComment {
+                id: row.get(0)?,
+                author: row.get(1)?,
+                body: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Failed to read cached comments: {}", error))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| format!("Failed to read cached comments: {}", error))
+}
+
+pub fn comment_sync_meta(conn: &Connection, task_id: i64) -> (i64, Option<String>) {
+    conn.query_row(
+        "SELECT github_comments_total, github_comments_synced_at FROM tasks WHERE id = ?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap_or((0, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2362,5 +2557,94 @@ mod tests {
             connector_credential(&conn, connector_id).unwrap().is_some(),
             "a disabled connector keeps its credential so the test button still works"
         );
+    }
+
+    #[test]
+    fn comment_cache_tracks_issue_counts_and_replaces_rows() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        let mut payload = sample_issue(60, "2026-11-01T00:00:00Z");
+        payload["comments"] = json!(2);
+        let payload = issue(payload);
+        upsert_issue(&conn, &plan, &payload).unwrap();
+        let (task_id, _, _, _) = task_row(&conn, 60);
+
+        let candidates = comment_sync_candidates(&conn, &plan, &[payload.clone()]).unwrap();
+        assert_eq!(
+            candidates.len(),
+            1,
+            "a new comment count must trigger a sync"
+        );
+        assert_eq!(candidates[0].task_id, task_id);
+        assert_eq!(candidates[0].github_total, 2);
+
+        let comments = vec![
+            SyncedComment {
+                id: 1,
+                author: "reporter".to_string(),
+                body: "still broken".to_string(),
+                created_at: Some("2026-11-01 00:00:00".to_string()),
+                updated_at: None,
+            },
+            SyncedComment {
+                id: 2,
+                author: "kevinzjpeng".to_string(),
+                body: "fixed in v2".to_string(),
+                created_at: Some("2026-11-02 00:00:00".to_string()),
+                updated_at: None,
+            },
+        ];
+        replace_issue_comments(&conn, task_id, 2, &comments).unwrap();
+        assert!(comment_sync_candidates(&conn, &plan, &[payload.clone()])
+            .unwrap()
+            .is_empty());
+        assert_eq!(comment_sync_meta(&conn, task_id).0, 2);
+        assert_eq!(list_issue_comments(&conn, task_id).unwrap(), comments);
+
+        let mut edited = payload.clone();
+        edited.comments = 3;
+        let candidates = comment_sync_candidates(&conn, &plan, &[edited]).unwrap();
+        assert_eq!(candidates.len(), 1);
+        replace_issue_comments(&conn, task_id, 3, &comments[..1]).unwrap();
+        assert_eq!(
+            list_issue_comments(&conn, task_id).unwrap().len(),
+            1,
+            "a refresh replaces the cached rows instead of appending"
+        );
+
+        conn.execute("DELETE FROM tasks WHERE id=?1", [task_id])
+            .unwrap();
+        assert!(list_issue_comments(&conn, task_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pull_requests_and_zero_comment_issues_are_not_comment_candidates() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+
+        let mut plain = sample_issue(70, "2026-11-01T00:00:00Z");
+        plain["comments"] = json!(0);
+        upsert_issue(&conn, &plan, &issue(plain.clone())).unwrap();
+        assert!(comment_sync_candidates(&conn, &plan, &[issue(plain)])
+            .unwrap()
+            .is_empty());
+
+        let mut pr = sample_issue(71, "2026-11-01T00:00:00Z");
+        pr["comments"] = json!(4);
+        pr["pull_request"] = json!({ "url": "https://api.github.com/pulls/71" });
+        assert!(comment_sync_candidates(&conn, &plan, &[issue(pr)])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn issue_payloads_default_the_comment_count() {
+        let conn = connection();
+        let plan = seeded_plan(&conn);
+        let payload = sample_issue(80, "2026-11-01T00:00:00Z");
+        assert_eq!(issue(payload.clone()).comments, 0);
+        upsert_issue(&conn, &plan, &issue(payload)).unwrap();
+        let (task_id, _, _, _) = task_row(&conn, 80);
+        assert_eq!(comment_sync_meta(&conn, task_id), (0, None));
     }
 }

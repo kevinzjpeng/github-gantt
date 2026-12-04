@@ -47,7 +47,7 @@
                         <div><span class="text-gray-500">创建人：</span>{{ task.created_by_name }}</div>
                         {% match issue_analysis %}{% when Some(analysis) %}<div class="md:col-span-2 border-t pt-3 flex flex-wrap gap-4"><div><span class="text-gray-500">AI 评分：</span><span class="font-semibold text-indigo-700">{{ analysis.score }}</span><span class="text-xs text-gray-500 ml-1">· {{ analysis.action_label }} · 建议 {{ analysis.priority_label }}</span></div></div>{% when None %}{% endmatch %}
                         {% if can_edit_fields %}<div id="assignee-suggestion" class="md:col-span-2 border-t pt-3"><span class="text-gray-500">建议负责人：</span><span class="text-gray-400 text-xs">加载中…</span></div>{% endif %}
-                        {% if let Some(url) = task.github_url %}<div class="md:col-span-2 border-t pt-3"><span class="text-gray-500">GitHub：</span><a class="text-blue-700 hover:underline" href="{{ url }}" target="_blank" rel="noopener">在 GitHub 查看该 issue</a>{% if let Some(stamp) = task.github_synced_at %}<span class="text-xs text-gray-500"> · 最近同步 {{ stamp }}（UTC）</span>{% endif %}<p class="text-xs text-gray-500 mt-1">同步任务的标题、描述、状态、优先级和指派人以 GitHub 为准；所属项目与起止日期由本地掌握。</p></div>{% endif %}
+                        {% if let Some(url) = task.github_url %}<div class="md:col-span-2 border-t pt-3"><span class="text-gray-500">GitHub：</span><a class="text-blue-700 hover:underline" href="{{ url }}" target="_blank" rel="noopener">在 GitHub 查看该 issue</a>{% if let Some(stamp) = task.github_synced_at %}<span class="text-xs text-gray-500"> · 最近同步 {{ stamp }}（UTC）</span>{% endif %}{% if github_comment_total > 0 %}<span class="text-xs text-gray-500"> · 评论 {{ github_comment_total }} 条</span>{% endif %}<p class="text-xs text-gray-500 mt-1">同步任务的标题、描述、状态、优先级、指派人和评论以 GitHub 为准；所属项目与起止日期由本地掌握。</p></div>{% endif %}
                     </div>
                     {% if can_change_status %}<div id="status-editor" class="hidden mt-4 pt-4 border-t">
                         <form action="/tasks/{{ task.id }}/status" method="post" class="flex items-center gap-3">
@@ -117,6 +117,65 @@
                     </div>
                     {% endif %}
                 </div>
+                <script>
+                // Shared Markdown renderer: used by the tab panels below and by
+                // the comment cards, which are visible to every project member.
+                window.renderMarkdown = function(text) {
+                    if (!text) return '';
+                    let html = text
+                        .replace(/&/g, '&amp;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;');
+                    // Code blocks
+                    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre class="bg-gray-100 rounded p-2 my-2 text-xs overflow-x-auto"><code>$2</code></pre>');
+                    // Inline code
+                    html = html.replace(/`([^`]+)`/g, '<code class="bg-gray-100 px-1 rounded text-xs">$1</code>');
+                    // Headers
+                    html = html.replace(/^### (.+)$/gm, '<h4 class="font-semibold mt-3 mb-1">$1</h4>');
+                    html = html.replace(/^## (.+)$/gm, '<h3 class="font-bold mt-4 mb-2 text-lg">$1</h3>');
+                    html = html.replace(/^# (.+)$/gm, '<h2 class="font-bold mt-4 mb-2 text-xl">$1</h2>');
+                    // Bold
+                    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+                    // Links: GitHub comment bodies are authored outside the KB, so
+                    // only allow web-safe schemes and never let a quote break out
+                    // of the href attribute.
+                    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, href) => {
+                        const url = href.trim();
+                        const safe = /^(https?:\/\/|mailto:|\/|#)/i.test(url) ? url.replace(/"/g, '%22') : '#';
+                        return `<a href="${safe}" class="text-blue-600 underline" target="_blank">${label}</a>`;
+                    });
+                    // Unordered lists
+                    html = html.replace(/^- (.+)$/gm, '<li class="ml-4 list-disc">$1</li>');
+                    html = html.replace(/(<li[^>]*>.*<\/li>\n?)+/g, '<ul class="my-2">$&</ul>');
+                    // Ordered lists
+                    html = html.replace(/^\d+\. (.+)$/gm, '<li class="ml-4 list-decimal">$1</li>');
+                    // Tables
+                    html = html.replace(/((?:^\|.+\|\s*\n)+)/gm, (match) => {
+                        const rows = match.trim().split('\n');
+                        if (rows.length < 2) return match;
+                        const parseRow = (row) => row.split('|').slice(1, -1).map(c => c.trim());
+                        const headers = parseRow(rows[0]);
+                        const isSeparator = /^\|[\s\-:|]+\|$/.test(rows[1]);
+                        const dataStart = isSeparator ? 2 : 1;
+                        let table = '<table class="border-collapse my-3 text-sm w-full"><thead><tr>';
+                        headers.forEach(h => { table += `<th class="border border-gray-300 bg-gray-50 px-3 py-2 text-left font-semibold">${h}</th>`; });
+                        table += '</tr></thead><tbody>';
+                        for (let i = dataStart; i < rows.length; i++) {
+                            const cells = parseRow(rows[i]);
+                            table += '<tr>';
+                            cells.forEach(c => { table += `<td class="border border-gray-300 px-3 py-2">${c}</td>`; });
+                            table += '</tr>';
+                        }
+                        table += '</tbody></table>';
+                        return table;
+                    });
+                    // Paragraphs (lines not already wrapped)
+                    html = html.replace(/^(?!<[huplo]|<li|<pre|<code|<table)(.+)$/gm, '<p class="my-1">$1</p>');
+                    // Clean up empty paragraphs
+                    html = html.replace(/<p class="my-1"><\/p>/g, '');
+                    return html;
+                }
+                </script>
                 {% if can_edit_fields %}<div id="task-tabs" class="space-y-0"><div class="flex border-b border-slate-200 mb-4 -mt-1" role="tablist"><button type="button" role="tab" onclick="activateTaskTab('description')" data-tab="description" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">描述</button><button type="button" role="tab" onclick="activateTaskTab('analysis')" data-tab="analysis" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">AI 分析结果</button><button type="button" role="tab" onclick="activateTaskTab('reply')" data-tab="reply" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">回复/开发计划</button><button type="button" role="tab" onclick="activateTaskTab('investigation')" data-tab="investigation" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 -mb-px">调研设置与历史</button></div>
                 <div id="tab-description-card" class="bg-white shadow rounded-lg p-5"><h4 class="font-medium mb-2">描述</h4><div id="description-rendered" class="prose prose-sm max-w-none bg-gray-50 rounded p-3 text-sm"></div><script type="text/plain" id="description-raw">{{ task.description }}</script></div>
                 <div id="tab-analysis" class="tab-panel hidden"><div class="bg-white shadow rounded-lg p-5">
@@ -334,57 +393,6 @@
                         })
                         .catch(() => {});
 
-                    // Simple Markdown renderer
-                    window.renderMarkdown = function(text) {
-                        if (!text) return '';
-                        let html = text
-                            .replace(/&/g, '&amp;')
-                            .replace(/</g, '&lt;')
-                            .replace(/>/g, '&gt;');
-                        // Code blocks
-                        html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre class="bg-gray-100 rounded p-2 my-2 text-xs overflow-x-auto"><code>$2</code></pre>');
-                        // Inline code
-                        html = html.replace(/`([^`]+)`/g, '<code class="bg-gray-100 px-1 rounded text-xs">$1</code>');
-                        // Headers
-                        html = html.replace(/^### (.+)$/gm, '<h4 class="font-semibold mt-3 mb-1">$1</h4>');
-                        html = html.replace(/^## (.+)$/gm, '<h3 class="font-bold mt-4 mb-2 text-lg">$1</h3>');
-                        html = html.replace(/^# (.+)$/gm, '<h2 class="font-bold mt-4 mb-2 text-xl">$1</h2>');
-                        // Bold
-                        html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-                        // Links
-                        html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="text-blue-600 underline" target="_blank">$1</a>');
-                        // Unordered lists
-                        html = html.replace(/^- (.+)$/gm, '<li class="ml-4 list-disc">$1</li>');
-                        html = html.replace(/(<li[^>]*>.*<\/li>\n?)+/g, '<ul class="my-2">$&</ul>');
-                        // Ordered lists
-                        html = html.replace(/^\d+\. (.+)$/gm, '<li class="ml-4 list-decimal">$1</li>');
-                        // Tables
-                        html = html.replace(/((?:^\|.+\|\s*\n)+)/gm, (match) => {
-                            const rows = match.trim().split('\n');
-                            if (rows.length < 2) return match;
-                            const parseRow = (row) => row.split('|').slice(1, -1).map(c => c.trim());
-                            const headers = parseRow(rows[0]);
-                            const isSeparator = /^\|[\s\-:|]+\|$/.test(rows[1]);
-                            const dataStart = isSeparator ? 2 : 1;
-                            let table = '<table class="border-collapse my-3 text-sm w-full"><thead><tr>';
-                            headers.forEach(h => { table += `<th class="border border-gray-300 bg-gray-50 px-3 py-2 text-left font-semibold">${h}</th>`; });
-                            table += '</tr></thead><tbody>';
-                            for (let i = dataStart; i < rows.length; i++) {
-                                const cells = parseRow(rows[i]);
-                                table += '<tr>';
-                                cells.forEach(c => { table += `<td class="border border-gray-300 px-3 py-2">${c}</td>`; });
-                                table += '</tr>';
-                            }
-                            table += '</tbody></table>';
-                            return table;
-                        });
-                        // Paragraphs (lines not already wrapped)
-                        html = html.replace(/^(?!<[huplo]|<li|<pre|<code|<table)(.+)$/gm, '<p class="my-1">$1</p>');
-                        // Clean up empty paragraphs
-                        html = html.replace(/<p class="my-1"><\/p>/g, '');
-                        return html;
-                    }
-
                     // Render reply outputs in history as Markdown.
                     document.querySelectorAll('[data-reply-raw]').forEach((raw) => {
                         const target = raw.parentElement.querySelector('[data-reply-content]');
@@ -497,10 +505,6 @@
                     var analysisRaw = document.getElementById('analysis-reason-raw');
                     var analysisRendered = document.getElementById('analysis-reason-rendered');
                     if (analysisRaw && analysisRendered) { analysisRendered.innerHTML = renderMarkdown(analysisRaw.textContent); }
-                    document.querySelectorAll('[data-comment-raw]').forEach(function(el) {
-                        var target = el.parentElement.querySelector('[data-comment-rendered]');
-                        if (target) { target.innerHTML = renderMarkdown(el.textContent); }
-                    });
                     var tabs = document.getElementById('task-tabs');
                     if (!tabs) return;
                     var buttons = tabs.querySelectorAll('.tab-btn');
@@ -525,6 +529,34 @@
                 </script></div>
                 {% endif %}
                 <div class="bg-white shadow rounded-lg p-5 mt-4"><h3 class="font-semibold mb-3">评论（{{ comments.len() }}）</h3><div class="space-y-3">{% for comment in comments %}<div class="border rounded p-3"><div class="flex justify-between text-xs text-gray-500 mb-1"><span>{{ comment.author_name }}</span><span>{{ comment.created_at }}</span></div><div class="prose prose-sm max-w-none text-sm" data-comment-rendered></div><script type="text/plain" data-comment-raw>{{ comment.content }}</script></div>{% endfor %}{% if comments.is_empty() %}<div class="text-sm text-gray-500">暂无评论</div>{% endif %}</div>{% if can_comment %}<form action="/tasks/{{ task.id }}/comment" method="post" class="mt-4"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><textarea name="content" rows="3" required maxlength="5000" class="w-full border-gray-300 rounded" placeholder="添加评论"></textarea><button class="mt-2 px-4 py-2 bg-blue-600 text-white rounded">发表评论</button></form>{% endif %}</div>
+                {% if task.github_url.is_some() %}
+                <div class="bg-white shadow rounded-lg p-5 mt-4">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <h3 class="font-semibold">GitHub 评论（{{ github_comment_total }}）</h3>
+                        <span class="text-xs text-gray-500">只读缓存，随 GitHub 同步更新；回复请前往 GitHub</span>
+                    </div>
+                    {% if let Some(stamp) = github_comments_synced_at %}<p class="text-xs text-gray-500 mt-1">最近同步 {{ stamp }}（UTC）</p>{% endif %}
+                    {% if github_comments_truncated %}<p class="text-xs text-amber-700 mt-1">评论较多，仅缓存最近 {{ github_comments.len() }} 条。</p>{% endif %}
+                    <div class="space-y-3 mt-3">
+                        {% for comment in github_comments %}<div class="border rounded p-3"><div class="flex justify-between text-xs text-gray-500 mb-1"><span>{{ comment.author }}</span><span>{{ comment.created_at.as_deref().unwrap_or("-") }}</span></div><div class="prose prose-sm max-w-none text-sm" data-github-comment-rendered></div><script type="text/plain" data-github-comment-raw>{{ comment.body }}</script></div>{% endfor %}
+                        {% if github_comments.is_empty() %}<div class="text-sm text-gray-500">暂无评论</div>{% endif %}
+                    </div>
+                </div>
+                {% endif %}
+                <script>
+                (function() {
+                    var renderAll = function(rawSelector, targetSelector) {
+                        document.querySelectorAll(rawSelector).forEach(function(el) {
+                            var target = el.parentElement.querySelector(targetSelector);
+                            if (target) { target.innerHTML = renderMarkdown(el.textContent); }
+                        });
+                    };
+                    // This pass runs after the comment cards exist in the DOM, so
+                    // comments render for every project member, not just editors.
+                    renderAll('[data-comment-raw]', '[data-comment-rendered]');
+                    renderAll('[data-github-comment-raw]', '[data-github-comment-rendered]');
+                })();
+                </script>
             </section>
             <section class="bg-white shadow rounded-lg p-5 h-fit"><h3 class="font-semibold mb-3">活动记录</h3><ol class="space-y-3">{% for activity in activities %}<li class="text-sm border-l-2 border-blue-200 pl-3"><div class="font-medium">{{ activity.actor_name }} · {{ activity.action }}</div><div class="text-xs text-gray-500">{{ activity.created_at }}</div></li>{% endfor %}</ol></section>
         </div>
